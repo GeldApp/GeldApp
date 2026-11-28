@@ -93,6 +93,7 @@ References: [import/export formats](https://moneymoney.app/), [import details](h
 - [ ] **IO-03** — Documented automation API and macOS scripting integration; controlled data handoff to bookkeeping/receipt tools.
 - [ ] **EXT-01** — Sandboxed connector/import/export extension boundary, explicit permissions, versioning and trust/revocation policy.
 - [ ] **UX-01 · In progress** — Professional theme, distinctive editable logo, desktop icons, consistent design tokens and readable dense tables.
+  - Branding implementation: custom engraved G in forest/ivory, shared favicon/sidebar/loading artwork, editable lockup and sheet, regenerated native icon families; see [brand assets and regeneration](docs/brand.md). Independent review, browser/small-size checks and native platform appearance remain validation gates; UX-01 stays in progress.
 - [ ] **UX-02** — System light/dark appearance, DE/EN translation, locale-aware date/amount entry, currency formatting and keyboard shortcuts.
 - [ ] **UX-03** — Native menus/file dialogs, drag/drop imports, accessible focus and screen-reader flows, persisted window/table preferences.
 - [ ] **DATA-01** — Automated encrypted backups, retention, restore verification and schema upgrades; large-history pagination and indexing.
