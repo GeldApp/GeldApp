@@ -49,9 +49,9 @@ export default function App() {
  }
  const tx=useMemo(()=>ledger?.transactions.filter(t=>(accountFilter==='all'||t.accountId===accountFilter)&&(categoryFilter==='all'||t.category===categoryFilter)&&t.date.startsWith(month)&&`${t.merchant} ${t.note} ${t.category}`.toLowerCase().includes(query.toLowerCase())).sort((a,b)=>b.date.localeCompare(a.date)) || [],[ledger,query,accountFilter,categoryFilter,month]);
  if(loadError)return <div className="loading"><LockKeyhole/><h1>Your data needs attention.</h1><p>GeldApp could not read the saved ledger. It has been left untouched.</p><code>{loadError}</code></div>;
- if(!vaultStatus)return <div className="loading"><span className="brand-symbol">g</span><p>Making room for clarity…</p></div>;
+ if(!vaultStatus)return <div className="loading"><img className="brand-symbol" src="/geldapp-mark.svg" alt=""/><p>Making room for clarity…</p></div>;
  if(!vaultStatus.browser_preview&&!vaultStatus.unlocked)return <VaultGate status={vaultStatus} onUnlocked={completeUnlock}/>;
- if(!ledger)return <div className="loading"><span className="brand-symbol">g</span><p>Making room for clarity…</p></div>;
+ if(!ledger)return <div className="loading"><img className="brand-symbol" src="/geldapp-mark.svg" alt=""/><p>Making room for clarity…</p></div>;
  const monthTx=ledger.transactions.filter(t=>t.date.startsWith(month));
  const income=monthTx.filter(t=>t.amount>0&&t.category!=='Transfers').reduce((s,t)=>s+t.amount,0);
  const spending=-monthTx.filter(t=>t.amount<0&&t.category!=='Transfers').reduce((s,t)=>s+t.amount,0);

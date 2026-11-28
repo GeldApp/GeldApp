@@ -1,6 +1,6 @@
 # GeldApp visual identity
 
-GeldApp uses a blue-black-and-gold identity over a clear ivory interface. The original site mark is shared across the app, browser favicon, wordmark, and Tauri source icon so the product reads as one brand from landing page to desktop.
+GeldApp uses a navy-and-gold branching identity over a clear ivory interface. The branching mark is shared across the site, app, browser favicon, wordmark, and Tauri source icon so the product reads as one brand from landing page to desktop.
 
 ## Palette
 
@@ -8,7 +8,7 @@ GeldApp uses a blue-black-and-gold identity over a clear ivory interface. The or
 | --- | --- | --- |
 | Navy | `#123B73` | Brand mark, primary actions, balance card, selected navigation |
 | Deep navy | `#0C2B54` | Toasts and deep surfaces |
-| Warm gold | `#EFC76F` | Brand G, selected state details, current chart accents |
+| Warm gold | `#F2C76D` | Branching mark, selected state details, current chart accents |
 | Ink | `#172536` | Main text and wordmark |
 | Muted | `#5D6876` | Supporting text |
 | Ivory gray | `#F5F6F7` | Main canvas and light surfaces |
@@ -18,9 +18,9 @@ Gold stays on dark or tinted surfaces, or appears as a compact accent. Analytic 
 
 ## Assets
 
-- `public/geldapp.svg` and `public/geldapp-mark.svg` share the editable site mark for browser tabs and the compact app rail.
+- `public/geldapp.svg`, `public/geldapp-mark.svg`, and `site/assets/mark.svg` share the editable branching mark for browser tabs, the compact app rail, and the marketing site.
 - `public/geldapp-wordmark.svg` is the editable lockup.
-- `src-tauri/icons/app-icon.svg` is the editable desktop icon source. `npm run tauri -- icon src-tauri/icons/app-icon.svg` regenerates the standard Tauri PNG, ICNS, ICO, Android, and iOS assets.
+- `src-tauri/icons/app-icon.svg` is the editable desktop icon source. `npm run tauri -- icon src-tauri/icons/app-icon.svg --ios-color '#123b73'` regenerates the standard Tauri PNG, ICNS, ICO, Android, and iOS assets.
 - `brand-sheet.svg` presents the mark and palette.
 
 Bundled variable Manrope headings and DM Sans interface text keep the typography consistent with the site. The SVG path remains editable and scales cleanly at small sizes.
