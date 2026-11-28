@@ -1,8 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="700" height="144" viewBox="0 0 700 144" role="img" aria-labelledby="title">
   <title id="title">GeldApp</title>
   <g transform="scale(.140625)">
-    <rect x="48" y="48" width="928" height="928" rx="232" fill="#153f35"/>
-    <path fill="#f6f7f3" d="M766 208v192h-34c-24-106-80-158-177-158-125 0-186 103-186 268 0 176 57 274 182 274 45 0 80-10 111-31V596c0-30-19-44-67-50l-39-45h258v35c-42 5-57 20-57 53v153c-54 48-135 82-224 82-188 0-311-120-311-310 0-185 130-314 327-314 76 0 132 20 177 46l18-38z"/>
+    <rect x="48" y="48" width="928" height="928" rx="232" fill="#123b73"/>
+    <path fill="#f2c76d" d="M485 798c2-72 4-154 2-240-3-130-39-210-134-244l12-32c72 20 122 66 148 132 32-81 82-131 157-161l13 34c-100 45-145 127-143 269l3 242c0 20-11 32-29 32-19 0-29-12-29-32Z"/>
+    <path fill="#f2c76d" d="M491 702c-17-84-58-121-135-129l4-32c100 4 157 55 175 147Z"/>
+    <circle cx="303" cy="288" r="40" fill="#f2c76d"/>
+    <circle cx="731" cy="239" r="44" fill="#f2c76d"/>
+    <circle cx="306" cy="552" r="35" fill="#f2c76d"/>
   </g>
-  <text x="170" y="99" fill="#1c2d28" font-family="Manrope, 'DM Sans', sans-serif" font-size="64" font-weight="700" letter-spacing="-3">GeldApp</text>
+  <text x="170" y="99" fill="#172536" font-family="Manrope, 'DM Sans', sans-serif" font-size="64" font-weight="700" letter-spacing="-3">GeldApp</text>
 </svg>
