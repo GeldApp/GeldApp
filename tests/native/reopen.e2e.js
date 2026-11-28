@@ -40,10 +40,10 @@ describe('native vault restart', () => {
 
     await $('button=Done').click();
     const beforeLifecycle = await nativeInvoke('vault_status');
-    await nativeInvoke('e2e_os_event', { reason: 'sleep', active: false });
+    await nativeInvoke('e2e_os_event', { reason: 'idle', active: false });
     await browser.waitUntil(async () => (await $('h1').getText()).includes('Welcome back.'), {
       timeout: 30_000,
-      timeoutMsg: 'A synthetic native sleep event did not clear the unlocked workspace.',
+      timeoutMsg: 'A synthetic native idle event did not clear the unlocked workspace.',
     });
 
     const staleSaveError = await browser.execute(async (generation) => {

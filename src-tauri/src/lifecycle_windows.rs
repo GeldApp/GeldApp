@@ -70,9 +70,9 @@ unsafe extern "system" fn window_proc(
             publish_os_activity(&hook.app, &hook.session, "sleep", true);
         }
         WM_NCDESTROY => {
-            let result = DefSubclassProc(hwnd, message, wparam, lparam);
             let _ = WTSUnRegisterSessionNotification(hwnd);
             let _ = RemoveWindowSubclass(hwnd, Some(window_proc), SUBCLASS_ID);
+            let result = DefSubclassProc(hwnd, message, wparam, lparam);
             drop(Box::from_raw(reference as *mut LifecycleHook));
             return result;
         }
