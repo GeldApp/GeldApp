@@ -13,6 +13,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::Mutex,
+    time::{Duration, Instant},
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -22,6 +23,7 @@ const KDF_ITERATIONS: u32 = 3;
 const VAULT_FORMAT: &str = "geldapp-vault";
 const KEY_AAD: &[u8] = b"geldapp-vault-key-v1";
 const DATA_AAD: &[u8] = b"geldapp-ledger-v1";
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct VaultFile {
@@ -57,12 +59,47 @@ pub struct Status {
     pub biometric_supported: bool,
     pub biometric_signing_entitlements: Option<BiometricSigningEntitlements>,
     pub previous_vault_exists: bool,
+    pub generation: u32,
+    pub session_active: bool,
+    pub lock_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct LockEvent {
+    pub generation: u32,
+    pub reason: String,
 }
 
 pub struct VaultSession {
     operation: Mutex<()>,
-    key: Mutex<Option<Zeroizing<[u8; 32]>>>,
+    state: Mutex<SessionState>,
     _process_lock: Option<File>,
+}
+
+struct SessionState {
+    generation: u32,
+    session_active: bool,
+    sleep_blocked: bool,
+    screen_sleep_blocked: bool,
+    session_blocked: bool,
+    lock_reason: Option<String>,
+    last_activity: Instant,
+    key: Option<Zeroizing<[u8; 32]>>,
+}
+
+impl SessionState {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            session_active: true,
+            sleep_blocked: false,
+            screen_sleep_blocked: false,
+            session_blocked: false,
+            lock_reason: None,
+            last_activity: Instant::now(),
+            key: None,
+        }
+    }
 }
 
 impl VaultSession {
@@ -70,7 +107,7 @@ impl VaultSession {
     pub fn new() -> Self {
         Self {
             operation: Mutex::new(()),
-            key: Mutex::new(None),
+            state: Mutex::new(SessionState::new()),
             _process_lock: None,
         }
     }
@@ -92,9 +129,124 @@ impl VaultSession {
         file.try_lock_exclusive().map_err(|_| "Another GeldApp process already owns this vault. Close it before opening this workspace.".to_string())?;
         Ok(Self {
             operation: Mutex::new(()),
-            key: Mutex::new(None),
+            state: Mutex::new(SessionState::new()),
             _process_lock: Some(file),
         })
+    }
+
+    #[cfg(test)]
+    pub fn generation(&self) -> u32 {
+        self.state
+            .lock()
+            .map(|state| state.generation)
+            .unwrap_or(u32::MAX)
+    }
+
+    pub fn record_activity(&self, generation: u32) -> Result<(), String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "Vault session is unavailable".to_string())?;
+        check_state(&state, generation)?;
+        if state.key.is_none() {
+            return Err("Vault is locked.".into());
+        }
+        state.last_activity = Instant::now();
+        Ok(())
+    }
+
+    pub fn enforce_idle_timeout(&self) -> Option<LockEvent> {
+        let mut state = self.state.lock().ok()?;
+        if !state.session_active
+            || state.key.is_none()
+            || state.last_activity.elapsed() < IDLE_TIMEOUT
+        {
+            return None;
+        }
+        Some(lock_state(&mut state, "idle"))
+    }
+
+    pub fn set_os_active(&self, active: bool, reason: &str) -> Option<LockEvent> {
+        let mut state = self.state.lock().ok()?;
+        let block = match reason {
+            "sleep" => &mut state.sleep_blocked,
+            "screen-sleep" => &mut state.screen_sleep_blocked,
+            _ => &mut state.session_blocked,
+        };
+        if active {
+            *block = false;
+            state.session_active =
+                !state.sleep_blocked && !state.screen_sleep_blocked && !state.session_blocked;
+            if state.session_active {
+                state.last_activity = Instant::now();
+            }
+            None
+        } else {
+            *block = true;
+            state.session_active = false;
+            Some(lock_state(&mut state, reason))
+        }
+    }
+
+    pub fn session_activity(&self) -> (u32, bool) {
+        self.state
+            .lock()
+            .map(|state| (state.generation, state.session_active))
+            .unwrap_or((u32::MAX, false))
+    }
+
+    #[cfg(test)]
+    pub fn lock_for_reason(&self, reason: &str, session_active: bool) -> LockEvent {
+        let mut state = self.state.lock().expect("Vault session is unavailable");
+        if session_active
+            && !state.sleep_blocked
+            && !state.screen_sleep_blocked
+            && !state.session_blocked
+        {
+            state.session_active = true;
+        }
+        lock_state(&mut state, reason)
+    }
+
+    pub fn lock_manual_at(&self, expected: u32) -> Result<LockEvent, String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "Vault session is unavailable".to_string())?;
+        check_state(&state, expected)?;
+        Ok(lock_state(&mut state, "manual"))
+    }
+
+    fn check_generation(&self, expected: u32) -> Result<(), String> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "Vault session is unavailable".to_string())?;
+        check_state(&state, expected)
+    }
+
+    fn key_for_generation(&self, expected: u32) -> Result<Zeroizing<[u8; 32]>, String> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "Vault session is unavailable".to_string())?;
+        check_state(&state, expected)?;
+        let Some(key) = state.key.as_ref() else {
+            return Err("Vault is locked.".into());
+        };
+        Ok(Zeroizing::new(**key))
+    }
+
+    fn publish_key(&self, expected: u32, key: Zeroizing<[u8; 32]>) -> Result<(), String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "Vault session is unavailable".to_string())?;
+        check_state(&state, expected)?;
+        state.key = Some(key);
+        state.lock_reason = None;
+        state.last_activity = Instant::now();
+        Ok(())
     }
 
     pub fn status(&self, directory: &Path) -> Result<Status, String> {
@@ -103,43 +255,69 @@ impl VaultSession {
             .lock()
             .map_err(|_| "Vault is busy".to_string())?;
         let envelope = read_vault(directory).ok();
-        let key = self
-            .key
+        let state = self
+            .state
             .lock()
             .map_err(|_| "Vault session is unavailable".to_string())?;
         let biometric_supported = cfg!(target_os = "macos");
         Ok(Status {
             vault_exists: vault_exists(directory),
-            unlocked: key.is_some(),
+            unlocked: state.key.is_some(),
             legacy_files: legacy_files(directory),
             biometric_enabled: envelope.as_ref().is_some_and(|v| v.biometric_enabled),
             biometric_available: platform_biometry_available(),
             biometric_supported,
             biometric_signing_entitlements: platform_biometric_signing_entitlements(),
             previous_vault_exists: previous_path(directory).is_file(),
+            generation: state.generation,
+            session_active: state.session_active,
+            lock_reason: state.lock_reason.clone(),
         })
     }
 
+    #[cfg(test)]
     pub fn setup(&self, directory: &Path, passphrase: &str, data: &str) -> Result<(), String> {
+        self.setup_at(self.generation(), directory, passphrase, data)
+    }
+
+    pub fn setup_at(
+        &self,
+        generation: u32,
+        directory: &Path,
+        passphrase: &str,
+        data: &str,
+    ) -> Result<(), String> {
         let _operation = self
             .operation
             .lock()
             .map_err(|_| "Vault is busy".to_string())?;
+        self.check_generation(generation)?;
         if vault_exists(directory) {
             return Err("An encrypted vault already exists. It was left unchanged.".into());
         }
         validate_data(data)?;
         let key = random_key()?;
         let envelope = create_envelope(passphrase, &key, data.as_bytes(), false)?;
+        self.check_generation(generation)?;
         write_vault(directory, &envelope)?;
-        *self
-            .key
-            .lock()
-            .map_err(|_| "Vault session is unavailable".to_string())? = Some(key);
+        self.check_generation(generation)?;
+        self.publish_key(generation, key)?;
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn migrate(&self, directory: &Path, passphrase: &str, source: &str) -> Result<(), String> {
+        self.migrate_at(self.generation(), directory, passphrase, source)
+    }
+
+    pub fn migrate_at(
+        &self,
+        generation: u32,
+        directory: &Path,
+        passphrase: &str,
+        source: &str,
+    ) -> Result<(), String> {
+        self.check_generation(generation)?;
         if vault_exists(directory) {
             return Err("An encrypted vault already exists. It was left unchanged.".into());
         }
@@ -151,14 +329,25 @@ impl VaultSession {
             "Could not read the selected legacy ledger. It was left unchanged.".to_string()
         })?);
         validate_data(&data)?;
-        self.setup(directory, passphrase, &data)
+        self.setup_at(generation, directory, passphrase, &data)
     }
 
+    #[cfg(test)]
     pub fn unlock(&self, directory: &Path, passphrase: &str) -> Result<(), String> {
+        self.unlock_at(self.generation(), directory, passphrase)
+    }
+
+    pub fn unlock_at(
+        &self,
+        generation: u32,
+        directory: &Path,
+        passphrase: &str,
+    ) -> Result<(), String> {
         let _operation = self
             .operation
             .lock()
             .map_err(|_| "Vault is busy".to_string())?;
+        self.check_generation(generation)?;
         let envelope = read_vault(directory)?;
         let key = unwrap_key(passphrase, &envelope)
             .map_err(|_| "Could not unlock vault. Check your passphrase.".to_string())?;
@@ -168,18 +357,17 @@ impl VaultSession {
         validate_data(
             std::str::from_utf8(&data).map_err(|_| "Vault data is invalid".to_string())?,
         )?;
-        *self
-            .key
-            .lock()
-            .map_err(|_| "Vault session is unavailable".to_string())? = Some(key);
+        self.check_generation(generation)?;
+        self.publish_key(generation, key)?;
         Ok(())
     }
 
-    pub fn unlock_biometric(&self, directory: &Path) -> Result<(), String> {
+    pub fn unlock_biometric_at(&self, generation: u32, directory: &Path) -> Result<(), String> {
         let _operation = self
             .operation
             .lock()
             .map_err(|_| "Vault is busy".to_string())?;
+        self.check_generation(generation)?;
         let envelope = read_vault(directory)?;
         if !envelope.biometric_enabled {
             return Err("Biometric unlocking is not enabled for this vault.".into());
@@ -191,17 +379,35 @@ impl VaultSession {
         validate_data(
             std::str::from_utf8(&data).map_err(|_| "Vault data is invalid".to_string())?,
         )?;
-        *self
-            .key
-            .lock()
-            .map_err(|_| "Vault session is unavailable".to_string())? = Some(key);
+        self.check_generation(generation)?;
+        self.publish_key(generation, key)?;
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn recover_previous(&self, directory: &Path, passphrase: &str) -> Result<(), String> {
         self.recover_previous_with_cleanup(directory, passphrase, platform_delete_biometric_key)
     }
 
+    pub fn recover_previous_at(
+        &self,
+        generation: u32,
+        directory: &Path,
+        passphrase: &str,
+    ) -> Result<(), String> {
+        self.recover_previous_with_cleanup_and_entropy_at(
+            generation,
+            directory,
+            passphrase,
+            platform_delete_biometric_key,
+            |bytes| {
+                getrandom::fill(bytes)
+                    .map_err(|_| "Could not generate secure random vault material".to_string())
+            },
+        )
+    }
+
+    #[cfg(test)]
     fn recover_previous_with_cleanup(
         &self,
         directory: &Path,
@@ -219,8 +425,26 @@ impl VaultSession {
         )
     }
 
+    #[cfg(test)]
     fn recover_previous_with_cleanup_and_entropy(
         &self,
+        directory: &Path,
+        passphrase: &str,
+        delete_biometric_key: impl FnOnce() -> Result<(), String>,
+        fill_rejected_id: impl FnOnce(&mut [u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.recover_previous_with_cleanup_and_entropy_at(
+            self.generation(),
+            directory,
+            passphrase,
+            delete_biometric_key,
+            fill_rejected_id,
+        )
+    }
+
+    fn recover_previous_with_cleanup_and_entropy_at(
+        &self,
+        generation: u32,
         directory: &Path,
         passphrase: &str,
         delete_biometric_key: impl FnOnce() -> Result<(), String>,
@@ -230,6 +454,7 @@ impl VaultSession {
             .operation
             .lock()
             .map_err(|_| "Vault is busy".to_string())?;
+        self.check_generation(generation)?;
         let previous = previous_path(directory);
         let raw = fs::read_to_string(&previous)
             .map_err(|_| "No readable previous encrypted vault exists.".to_string())?;
@@ -247,7 +472,11 @@ impl VaultSession {
         // Obtain every fallible local prerequisite before deleting the biometric key.
         let mut rejected_id_bytes = [0; 8];
         fill_rejected_id(&mut rejected_id_bytes)?;
+        self.check_generation(generation)?;
         let rejected_id = u64::from_le_bytes(rejected_id_bytes);
+        // This authorizes the Keychain and file transition as one operation.
+        // If an OS lock arrives while Keychain is responding, finish restoring
+        // a consistent envelope but never publish the recovered key afterward.
         let biometric_cleanup_needed = delete_biometric_key().is_err();
         // If Keychain refused removal, keep the recovery screen's opt-out visible
         // so the user can retry cleanup from Settings after unlocking by passphrase.
@@ -271,57 +500,63 @@ impl VaultSession {
         if let Ok(dir) = File::open(directory) {
             let _ = dir.sync_all();
         }
-        *self
-            .key
-            .lock()
-            .map_err(|_| "Vault session is unavailable".to_string())? = Some(key);
+        self.publish_key(generation, key)?;
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn load(&self, directory: &Path) -> Result<Option<String>, String> {
+        self.load_at(self.generation(), directory)
+    }
+
+    pub fn load_at(&self, generation: u32, directory: &Path) -> Result<Option<String>, String> {
         let _operation = self
             .operation
             .lock()
             .map_err(|_| "Vault is busy".to_string())?;
-        let key = self
-            .key
-            .lock()
-            .map_err(|_| "Vault session is unavailable".to_string())?;
-        let Some(key) = key.as_ref() else {
-            return Err("Vault is locked.".into());
-        };
+        let key = self.key_for_generation(generation)?;
         if !vault_exists(directory) {
             return Ok(None);
         }
         let envelope = read_vault(directory)?;
-        let data = decrypt_data(key, &envelope).map_err(|_| {
+        let data = decrypt_data(&key, &envelope).map_err(|_| {
             "Vault authentication failed. The encrypted data was not changed.".to_string()
         })?;
+        self.check_generation(generation)?;
         String::from_utf8(data.to_vec())
             .map(Some)
             .map_err(|_| "Vault data is invalid".into())
     }
 
+    #[cfg(test)]
     pub fn save(&self, directory: &Path, data: &str) -> Result<(), String> {
+        self.save_at(self.generation(), directory, data)
+    }
+
+    pub fn save_at(&self, generation: u32, directory: &Path, data: &str) -> Result<(), String> {
         let _operation = self
             .operation
             .lock()
             .map_err(|_| "Vault is busy".to_string())?;
+        self.check_generation(generation)?;
         validate_data(data)?;
-        let key = self
-            .key
-            .lock()
-            .map_err(|_| "Vault session is unavailable".to_string())?;
-        let Some(key) = key.as_ref() else {
-            return Err("Vault is locked.".into());
-        };
+        let key = self.key_for_generation(generation)?;
         let mut envelope = read_vault(directory)?;
-        encrypt_data(key, data.as_bytes(), &mut envelope)?;
+        encrypt_data(&key, data.as_bytes(), &mut envelope)?;
+        // This generation check is the save commit authorization point. A lock
+        // after it may complete the atomic ciphertext replacement already begun.
+        self.check_generation(generation)?;
         write_vault(directory, &envelope)
     }
 
-    pub fn set_biometric(&self, directory: &Path, enabled: bool) -> Result<(), String> {
-        self.set_biometric_with(
+    pub fn set_biometric_at(
+        &self,
+        generation: u32,
+        directory: &Path,
+        enabled: bool,
+    ) -> Result<(), String> {
+        self.set_biometric_at_with(
+            generation,
             directory,
             enabled,
             platform_store_biometric_key,
@@ -330,8 +565,28 @@ impl VaultSession {
         )
     }
 
+    #[cfg(test)]
     fn set_biometric_with(
         &self,
+        directory: &Path,
+        enabled: bool,
+        store_key: impl FnOnce(&[u8; 32]) -> Result<(), String>,
+        delete_key: impl FnOnce() -> Result<(), String>,
+        persist: impl FnOnce(&Path, &VaultFile) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.set_biometric_at_with(
+            self.generation(),
+            directory,
+            enabled,
+            store_key,
+            delete_key,
+            persist,
+        )
+    }
+
+    fn set_biometric_at_with(
+        &self,
+        generation: u32,
         directory: &Path,
         enabled: bool,
         store_key: impl FnOnce(&[u8; 32]) -> Result<(), String>,
@@ -342,16 +597,13 @@ impl VaultSession {
             .operation
             .lock()
             .map_err(|_| "Vault is busy".to_string())?;
-        let key = self
-            .key
-            .lock()
-            .map_err(|_| "Vault session is unavailable".to_string())?;
-        let Some(key) = key.as_ref() else {
-            return Err("Unlock the vault first.".into());
-        };
+        let key = self.key_for_generation(generation)?;
         let mut envelope = read_vault(directory)?;
+        // This check authorizes the provider/envelope transition. If locking
+        // starts after this point, finish the authorized transition consistently.
+        self.check_generation(generation)?;
         if enabled {
-            store_key(key)?;
+            store_key(&key)?;
             envelope.biometric_enabled = true;
             if let Err(persist_error) = persist(directory, &envelope) {
                 return match delete_key() {
@@ -371,16 +623,30 @@ impl VaultSession {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn lock(&self) -> Result<(), String> {
-        let _operation = self
-            .operation
-            .lock()
-            .map_err(|_| "Vault is busy".to_string())?;
-        *self
-            .key
-            .lock()
-            .map_err(|_| "Vault session is unavailable".to_string())? = None;
+        self.lock_for_reason("manual", true);
         Ok(())
+    }
+}
+
+fn check_state(state: &SessionState, expected: u32) -> Result<(), String> {
+    if state.generation != expected {
+        return Err("Vault session changed. Unlock again to continue.".into());
+    }
+    if !state.session_active {
+        return Err("Vault is unavailable while the operating system session is inactive.".into());
+    }
+    Ok(())
+}
+
+fn lock_state(state: &mut SessionState, reason: &str) -> LockEvent {
+    state.generation = state.generation.wrapping_add(1);
+    state.key = None;
+    state.lock_reason = Some(reason.to_owned());
+    LockEvent {
+        generation: state.generation,
+        reason: reason.to_owned(),
     }
 }
 
@@ -882,6 +1148,56 @@ mod tests {
     const PASS: &str = "correct horse battery staple";
     const LEDGER: &str =
         r#"{"version":1,"accounts":[],"transactions":[],"budgets":[],"drafts":[]}"#;
+
+    #[test]
+    fn idle_lock_fences_stale_writes_and_preserves_the_last_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let session = VaultSession::new();
+        session.setup_at(0, directory.path(), PASS, LEDGER).unwrap();
+        let committed = r#"{"version":1,"accounts":[],"transactions":[],"budgets":[{"id":"saved","category":"Groceries","limit":100}],"drafts":[]}"#;
+        let stale = r#"{"version":1,"accounts":[],"transactions":[],"budgets":[{"id":"stale","category":"Groceries","limit":200}],"drafts":[]}"#;
+        session.save_at(0, directory.path(), committed).unwrap();
+        session.state.lock().unwrap().last_activity = Instant::now() - IDLE_TIMEOUT;
+
+        let event = session.enforce_idle_timeout().unwrap();
+        assert_eq!(event.reason, "idle");
+        assert_eq!(event.generation, 1);
+        assert!(session.save_at(0, directory.path(), stale).is_err());
+        assert!(!session.status(directory.path()).unwrap().unlocked);
+
+        session.unlock_at(1, directory.path(), PASS).unwrap();
+        assert_eq!(
+            session.load_at(1, directory.path()).unwrap().as_deref(),
+            Some(committed)
+        );
+    }
+
+    #[test]
+    fn sleep_and_session_lock_blocks_are_independent_and_never_auto_unlock() {
+        let directory = tempfile::tempdir().unwrap();
+        let session = VaultSession::new();
+        session.setup_at(0, directory.path(), PASS, LEDGER).unwrap();
+
+        let sleep = session.set_os_active(false, "sleep").unwrap();
+        assert_eq!(sleep.generation, 1);
+        let session_lock = session.set_os_active(false, "session-lock").unwrap();
+        assert_eq!(session_lock.generation, 2);
+        assert!(session.set_os_active(true, "sleep").is_none());
+        assert!(!session.status(directory.path()).unwrap().session_active);
+        assert!(session.unlock_at(2, directory.path(), PASS).is_err());
+
+        assert!(session.set_os_active(true, "session-lock").is_none());
+        let status = session.status(directory.path()).unwrap();
+        assert!(status.session_active);
+        assert!(!status.unlocked);
+        assert_eq!(status.lock_reason.as_deref(), Some("session-lock"));
+        session.unlock_at(2, directory.path(), PASS).unwrap();
+        assert!(session
+            .status(directory.path())
+            .unwrap()
+            .lock_reason
+            .is_none());
+    }
 
     #[test]
     fn legacy_argon2id_derivation_remains_compatible() {
