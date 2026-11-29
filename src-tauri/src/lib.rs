@@ -105,6 +105,16 @@ async fn vault_status(
 }
 
 #[tauri::command]
+async fn vault_session_snapshot(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, VaultState>,
+) -> Result<vault::SessionSnapshot, String> {
+    let session = state.0.clone();
+    emit_idle_lock(&app, &session);
+    blocking(move || session.session_snapshot()).await?
+}
+
+#[tauri::command]
 async fn setup_vault(
     app: tauri::AppHandle,
     state: tauri::State<'_, VaultState>,
@@ -184,8 +194,8 @@ async fn lock_vault(
     let session = state.0.clone();
     emit_idle_lock(&app, &session);
     let event = blocking(move || session.lock_manual_at(generation)).await??;
-    app.emit("vault-locked", event)
-        .map_err(|_| "Could not notify the interface that the vault locked".to_string())
+    let _ = app.emit("vault-locked", event);
+    Ok(())
 }
 
 #[tauri::command]
@@ -251,6 +261,7 @@ async fn e2e_os_event(
     state: tauri::State<'_, VaultState>,
     reason: String,
     active: bool,
+    emit_event: bool,
 ) -> Result<(), String> {
     if !["idle", "sleep", "session-lock"].contains(&reason.as_str()) {
         return Err("Unsupported isolated lifecycle event".into());
@@ -258,10 +269,14 @@ async fn e2e_os_event(
     let session = state.0.clone();
     if reason == "idle" {
         let event = session.lock_for_reason("idle", true);
-        app.emit("vault-locked", event)
-            .map_err(|_| "Could not notify the interface that the vault locked".to_string())?;
-    } else {
+        if emit_event {
+            app.emit("vault-locked", event)
+                .map_err(|_| "Could not notify the interface that the vault locked".to_string())?;
+        }
+    } else if emit_event {
         publish_os_activity(&app, &session, &reason, active);
+    } else {
+        let _ = session.set_os_active(active, &reason);
     }
     Ok(())
 }
@@ -320,6 +335,7 @@ pub fn run() {
     #[cfg(not(feature = "e2e"))]
     let app = builder.invoke_handler(tauri::generate_handler![
         vault_status,
+        vault_session_snapshot,
         setup_vault,
         migrate_legacy_vault,
         unlock_vault,
@@ -335,6 +351,7 @@ pub fn run() {
     #[cfg(feature = "e2e")]
     let app = builder.invoke_handler(tauri::generate_handler![
         vault_status,
+        vault_session_snapshot,
         setup_vault,
         migrate_legacy_vault,
         unlock_vault,

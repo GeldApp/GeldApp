@@ -64,6 +64,14 @@ pub struct Status {
     pub lock_reason: Option<String>,
 }
 
+#[derive(Clone, Serialize)]
+pub struct SessionSnapshot {
+    pub generation: u32,
+    pub session_active: bool,
+    pub unlocked: bool,
+    pub lock_reason: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct LockEvent {
     pub generation: u32,
@@ -203,6 +211,19 @@ impl VaultSession {
             .lock()
             .map(|state| (state.generation, state.session_active))
             .unwrap_or((u32::MAX, false))
+    }
+
+    pub fn session_snapshot(&self) -> Result<SessionSnapshot, String> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "Vault session is unavailable".to_string())?;
+        Ok(SessionSnapshot {
+            generation: state.generation,
+            session_active: state.session_active,
+            unlocked: state.key.is_some(),
+            lock_reason: state.lock_reason.clone(),
+        })
     }
 
     #[cfg(any(test, feature = "e2e"))]
@@ -1205,6 +1226,11 @@ mod tests {
 
         let sleep = session.set_os_active(false, "sleep").unwrap();
         assert_eq!(sleep.generation, 1);
+        let snapshot = session.session_snapshot().unwrap();
+        assert_eq!(snapshot.generation, 1);
+        assert!(!snapshot.session_active);
+        assert!(!snapshot.unlocked);
+        assert_eq!(snapshot.lock_reason.as_deref(), Some("sleep"));
         let session_lock = session.set_os_active(false, "session-lock").unwrap();
         assert_eq!(session_lock.generation, 2);
         assert!(session.set_os_active(true, "sleep").is_none());
