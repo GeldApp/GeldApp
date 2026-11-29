@@ -3,32 +3,37 @@ import { validateLedger, type Ledger } from './domain';
 
 const key='geldapp.ledger.v1';
 export type BiometricSigningEntitlements={application_identifier:boolean;keychain_access_groups:boolean;application_groups:boolean};
-export type VaultStatus={vault_exists:boolean;unlocked:boolean;legacy_files:string[];biometric_enabled:boolean;biometric_available:boolean;biometric_supported:boolean;biometric_signing_entitlements:BiometricSigningEntitlements|null;previous_vault_exists:boolean;browser_preview?:boolean};
+export type VaultStatus={vault_exists:boolean;unlocked:boolean;generation:number;session_active:boolean;lock_reason:string|null;legacy_files:string[];biometric_enabled:boolean;biometric_available:boolean;biometric_supported:boolean;biometric_signing_entitlements:BiometricSigningEntitlements|null;previous_vault_exists:boolean;browser_preview?:boolean};
+export type VaultSessionSnapshot={generation:number;session_active:boolean;unlocked:boolean;lock_reason:string|null};
 
 export async function getVaultStatus():Promise<VaultStatus> {
   if(isTauri()) return invoke<VaultStatus>('vault_status');
-  return {vault_exists:!!localStorage.getItem(key),unlocked:true,legacy_files:[],biometric_enabled:false,biometric_available:false,biometric_supported:false,biometric_signing_entitlements:null,previous_vault_exists:false,browser_preview:true};
+  return {vault_exists:!!localStorage.getItem(key),unlocked:true,generation:0,session_active:true,lock_reason:null,legacy_files:[],biometric_enabled:false,biometric_available:false,biometric_supported:false,biometric_signing_entitlements:null,previous_vault_exists:false,browser_preview:true};
 }
-export async function loadLedger():Promise<Ledger|null> {
-  const raw = isTauri() ? await invoke<string|null>('load_ledger') : localStorage.getItem(key);
+export async function getVaultSessionSnapshot():Promise<VaultSessionSnapshot> {
+  return invoke<VaultSessionSnapshot>('vault_session_snapshot');
+}
+export async function loadLedger(generation:number):Promise<Ledger|null> {
+  const raw = isTauri() ? await invoke<string|null>('load_ledger',{generation}) : localStorage.getItem(key);
   return raw ? validateLedger(JSON.parse(raw)) : null;
 }
-export async function saveLedger(ledger:Ledger) {
+export async function saveLedger(ledger:Ledger,generation:number) {
   const data=JSON.stringify(ledger);
-  if(isTauri()) await invoke('save_ledger',{data}); else localStorage.setItem(key,data);
+  if(isTauri()) await invoke('save_ledger',{data,generation}); else localStorage.setItem(key,data);
 }
-export async function setupVault(passphrase:string,ledger:Ledger) {
+export async function setupVault(passphrase:string,ledger:Ledger,generation:number) {
   if(!isTauri()) { localStorage.setItem(key,JSON.stringify(ledger)); return; }
-  await invoke('setup_vault',{passphrase,data:JSON.stringify(ledger)});
+  await invoke('setup_vault',{passphrase,data:JSON.stringify(ledger),generation});
 }
-export async function migrateLegacyVault(passphrase:string,source:string) {
-  await invoke('migrate_legacy_vault',{passphrase,source});
+export async function migrateLegacyVault(passphrase:string,source:string,generation:number) {
+  await invoke('migrate_legacy_vault',{passphrase,source,generation});
 }
-export async function unlockVault(passphrase:string) { await invoke('unlock_vault',{passphrase}); }
-export async function unlockBiometric() { await invoke('unlock_biometric'); }
-export async function recoverPreviousVault(passphrase:string) { await invoke('recover_previous_vault',{passphrase}); }
-export async function lockVault() { if(isTauri()) await invoke('lock_vault'); }
-export async function setVaultBiometric(enabled:boolean) { await invoke('set_vault_biometric',{enabled}); }
+export async function unlockVault(passphrase:string,generation:number) { await invoke('unlock_vault',{passphrase,generation}); }
+export async function unlockBiometric(generation:number) { await invoke('unlock_biometric',{generation}); }
+export async function recoverPreviousVault(passphrase:string,generation:number) { await invoke('recover_previous_vault',{passphrase,generation}); }
+export async function lockVault(generation:number) { if(isTauri()) await invoke('lock_vault',{generation}); }
+export async function setVaultBiometric(enabled:boolean,generation:number) { await invoke('set_vault_biometric',{enabled,generation}); }
+export async function vaultActivity(generation:number) { if(isTauri()) await invoke('vault_activity',{generation}); }
 
 export function download(name:string, data:string, type='application/json') {
   const url=URL.createObjectURL(new Blob([data],{type}));
