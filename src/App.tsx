@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, t
 import { ArrowDownLeft, ArrowUpRight, ArrowRight, ArrowLeftRight, Plus, LayoutDashboard, Wallet, ChartNoAxesCombined, Settings, Search, ChevronDown, ChevronRight, Check, X, Download, Upload, ShieldCheck, SlidersHorizontal, Ellipsis, Coffee, ShoppingBag, ShoppingBasket, TrainFront, House, Heart, Music2, CircleHelp, Landmark, Sparkles, Eye, EyeOff, LockKeyhole, FileText, CheckCheck } from 'lucide-react';
 import { categories, money, parseMoney, parseCsv, importTransactions, exportCsv, validIban, today, type Ledger, type Transaction, type Category, type Account } from './domain';
 import { demoLedger } from './demo';
-import { getVaultStatus, loadLedger, saveLedger, download, encryptBackup, decryptBackup, lockVault, setVaultBiometric, vaultActivity, type VaultStatus } from './storage';
+import { getVaultStatus, getVaultSessionSnapshot, loadLedger, saveLedger, download, encryptBackup, decryptBackup, lockVault, setVaultBiometric, vaultActivity, type VaultStatus } from './storage';
 import { VaultGate } from './Vault';
 import { defaultDataProtectionGroupDeclared } from './biometric-status';
 import { applyIfCurrent, LatestRequest, lockAfterSaves, SessionEpoch, shouldSendActivityPing, type VaultLockedEvent, type VaultSessionActiveEvent } from './session';
@@ -31,6 +31,7 @@ export default function App() {
  const statusRequestSequence=useRef(new LatestRequest());
  const handleNativeLockRef=useRef<(event:VaultLockedEvent)=>void>(()=>{});
  const refreshSessionRef=useRef<(loadIfNeeded:boolean)=>Promise<void>>(async()=>{});
+ const clearUnlockedWorkspaceRef=useRef<()=>void>(()=>{});
  const setLedger=(next:SetStateAction<Ledger|null>)=>{const value=typeof next==='function'?(next as (value:Ledger|null)=>Ledger|null)(ledgerRef.current):next;ledgerRef.current=value;setLedgerState(value);};
  const setVaultStatus=(next:SetStateAction<VaultStatus|null>)=>{const value=typeof next==='function'?(next as (value:VaultStatus|null)=>VaultStatus|null)(vaultStatusRef.current):next;vaultStatusRef.current=value;setVaultStatusState(value);};
  const browserPreview=Boolean(vaultStatus?.browser_preview);const vaultUnlocked=Boolean(vaultStatus?.unlocked);const vaultGeneration=vaultStatus?.generation;
@@ -78,6 +79,36 @@ export default function App() {
   return()=>{for(const name of events)window.removeEventListener(name,activity);};
  },[vaultStatus?.generation,vaultStatus?.session_active,vaultStatus?.unlocked]);
  useEffect(()=>{
+  const generation=vaultStatus?.generation;
+  if(!isTauri()||generation===undefined||!vaultStatus?.unlocked||!vaultStatus.session_active)return;
+  let alive=true;let inFlight=false;
+  const hideUntilVerified=(ticket:{generation:number;epoch:number})=>{
+   if(!alive||!sessionRef.current.isCurrent(ticket))return false;
+   statusRequestSequence.current.invalidate();sessionRef.current.invalidatePendingUiWork();setSuspendedUi(true);clearUnlockedWorkspaceRef.current();return true;
+  };
+  const poll=async()=>{
+   if(!alive||inFlight||document.visibilityState!=='visible')return;
+   const ticket=sessionRef.current.capture();if(!ticket||ticket.generation!==generation)return;
+   inFlight=true;let timedOut=false;
+   const timeout=setTimeout(()=>{timedOut=hideUntilVerified(ticket);if(timedOut)void refreshSessionRef.current(false).catch(()=>{});},5000);
+   try {
+    const snapshot=await getVaultSessionSnapshot();
+    if(!alive)return;
+    if(timedOut){await refreshSessionRef.current(false).catch(()=>{});return;}
+    if(!sessionRef.current.isCurrent(ticket))return;
+    const result=sessionRef.current.reconcile(snapshot);
+    if(!result.accepted)return;
+    if(result.invalidated||snapshot.generation!==ticket.generation||!snapshot.unlocked||!snapshot.session_active){
+     setSuspendedUi(true);clearUnlockedWorkspaceRef.current();await refreshSessionRef.current(false).catch(()=>{});
+    }
+   } catch {
+    if(hideUntilVerified(ticket))await refreshSessionRef.current(false).catch(()=>{});
+   } finally {clearTimeout(timeout);inFlight=false;}
+  };
+  void poll();const interval=setInterval(()=>void poll(),2000);
+  return()=>{alive=false;clearInterval(interval);};
+ },[vaultStatus?.generation,vaultStatus?.session_active,vaultStatus?.unlocked]);
+ useEffect(()=>{
   if(!isTauri())return;
   const reconcile=()=>{if(document.visibilityState==='visible')void refreshSessionRef.current(false).catch(()=>{});};
   const visibility=()=>{if(document.visibilityState==='hidden')setSuspendedUi(true);else reconcile();};
@@ -87,6 +118,7 @@ export default function App() {
  useEffect(()=>{const fn=(e:KeyboardEvent)=>{if(e.key==='Escape'){setModal(null);setSelected(null);} if((e.metaKey||e.ctrlKey)&&e.key==='k'){e.preventDefault();document.getElementById('search')?.focus();}};document.addEventListener('keydown',fn);return()=>document.removeEventListener('keydown',fn);},[]);
  useEffect(()=>{ if(!modal&&!selected)return; const prior=document.activeElement as HTMLElement|null; const dialog=document.querySelector<HTMLElement>('[role="dialog"]'); const selectors='button, input, select, textarea, [tabindex="0"]'; const focusable=()=>Array.from(dialog?.querySelectorAll<HTMLElement>(selectors)||[]).filter(el=>!el.hasAttribute('disabled')); focusable()[0]?.focus(); const trap=(e:KeyboardEvent)=>{if(e.key!=='Tab')return;const els=focusable(); const first=els[0],last=els.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last?.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first?.focus();}};document.addEventListener('keydown',trap);return()=>{document.removeEventListener('keydown',trap);prior?.focus();}; },[modal,selected]);
  function clearUnlockedWorkspace() { setSelected(null);setModal(null);setError('');setBusy(false);setLocking(false);setQuery('');setAccountFilter('all');setCategoryFilter('all');setHidden(false);setLedger(null);setToast('');setSaved(false);setSaveError('');setLoadError('');if(fileRef.current)fileRef.current.value=''; }
+ clearUnlockedWorkspaceRef.current=clearUnlockedWorkspace;
  function applyStatus(status:VaultStatus) {
   if(!status.browser_preview){
    const result=sessionRef.current.reconcile(status);
@@ -156,7 +188,13 @@ export default function App() {
   } catch(e) {
    setLocking(false);
    if(!sessionRef.current.isCurrent(ticket)){return;}
-   setSaveError('Could not finish locking; the vault remains open.');notify((e as Error).message||'Could not save and lock the vault.');
+   try { await refreshSession(false); }
+   catch {
+    statusRequestSequence.current.invalidate();sessionRef.current.invalidatePendingUiWork();clearUnlockedWorkspace();setVaultStatus(null);setLoadError('Could not confirm whether the vault is locked. Restart GeldApp and check before continuing.');return;
+   }
+   const confirmed=vaultStatusRef.current;
+   if(!sessionRef.current.isCurrent(ticket)||!confirmed||confirmed.generation!==ticket.generation||!confirmed.unlocked||!confirmed.session_active)return;
+   setSaveError('The vault is still unlocked. Review any unsaved changes before trying again.');notify((e as Error).message||'Could not complete the lock. The vault is still unlocked.');
   }
  }
  const tx=useMemo(()=>ledger?.transactions.filter(t=>(accountFilter==='all'||t.accountId===accountFilter)&&(categoryFilter==='all'||t.category===categoryFilter)&&t.date.startsWith(month)&&`${t.merchant} ${t.note} ${t.category}`.toLowerCase().includes(query.toLowerCase())).sort((a,b)=>b.date.localeCompare(a.date)) || [],[ledger,query,accountFilter,categoryFilter,month]);

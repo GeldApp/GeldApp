@@ -50,6 +50,19 @@ describe('SessionEpoch', () => {
     expect(result.becameLocked).toBe(true);
     expect(session.isCurrent(ticket)).toBe(false);
   });
+
+  it('detects a missed idle event from the native session snapshot and rejects stale work', async () => {
+    const session = new SessionEpoch();
+    session.reconcile(unlocked(12));
+    const ticket = session.capture();
+    const apply = vi.fn();
+
+    // The idle event was lost; the periodic native snapshot observes the bumped epoch.
+    const result = session.reconcile({ generation: 13, session_active: true, unlocked: false });
+    expect(result.invalidated).toBe(true);
+    await expect(applyIfCurrent(Promise.resolve('old decrypted data'), () => session.isCurrent(ticket), apply)).resolves.toBe(false);
+    expect(apply).not.toHaveBeenCalled();
+  });
 });
 
 describe('LatestRequest', () => {
@@ -88,6 +101,29 @@ describe('lockAfterSaves', () => {
 
     expect(result).toBe(true);
     expect(events).toEqual(['drained', 'saved', 'locked', 'cleared']);
+  });
+
+  it('clears the workspace after successful manual lock even when the lock event was lost', async () => {
+    const session = new SessionEpoch();
+    session.reconcile(unlocked(21));
+    const ticket = session.capture();
+    const events: string[] = [];
+
+    const completed = await lockAfterSaves(
+      () => session.isCurrent(ticket),
+      Promise.resolve(),
+      async () => { events.push('saved'); },
+      async () => { events.push('native-locked-event-not-delivered'); },
+      () => {
+        expect(session.lock({ generation: 22, reason: 'manual' })).toBe(true);
+        events.push('workspace-cleared');
+      },
+    );
+
+    expect(completed).toBe(true);
+    expect(events).toEqual(['saved', 'native-locked-event-not-delivered', 'workspace-cleared']);
+    expect(session.isCurrent(ticket)).toBe(false);
+    expect(session.lock({ generation: 22, reason: 'manual' })).toBe(false);
   });
 
   it('does not save or call native lock if a forced lock invalidates the pending drain', async () => {
