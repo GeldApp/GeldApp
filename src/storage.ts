@@ -4,10 +4,14 @@ import { validateLedger, type Ledger } from './domain';
 const key='geldapp.ledger.v1';
 export type BiometricSigningEntitlements={application_identifier:boolean;keychain_access_groups:boolean;application_groups:boolean};
 export type VaultStatus={vault_exists:boolean;unlocked:boolean;generation:number;session_active:boolean;lock_reason:string|null;legacy_files:string[];biometric_enabled:boolean;biometric_available:boolean;biometric_supported:boolean;biometric_signing_entitlements:BiometricSigningEntitlements|null;previous_vault_exists:boolean;browser_preview?:boolean};
+export type VaultSessionSnapshot={generation:number;session_active:boolean;unlocked:boolean;lock_reason:string|null};
 
 export async function getVaultStatus():Promise<VaultStatus> {
   if(isTauri()) return invoke<VaultStatus>('vault_status');
   return {vault_exists:!!localStorage.getItem(key),unlocked:true,generation:0,session_active:true,lock_reason:null,legacy_files:[],biometric_enabled:false,biometric_available:false,biometric_supported:false,biometric_signing_entitlements:null,previous_vault_exists:false,browser_preview:true};
+}
+export async function getVaultSessionSnapshot():Promise<VaultSessionSnapshot> {
+  return invoke<VaultSessionSnapshot>('vault_session_snapshot');
 }
 export async function loadLedger(generation:number):Promise<Ledger|null> {
   const raw = isTauri() ? await invoke<string|null>('load_ledger',{generation}) : localStorage.getItem(key);
