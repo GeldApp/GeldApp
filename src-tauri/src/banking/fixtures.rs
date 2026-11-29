@@ -18,6 +18,7 @@ pub(super) struct SyntheticConnector {
     calls_changed: Arc<Notify>,
     in_flight_dropped: Arc<AtomicBool>,
     capabilities: Capabilities,
+    bank_id: BankId,
 }
 
 struct State {
@@ -45,7 +46,22 @@ impl SyntheticConnector {
         })
     }
 
+    pub(super) fn with_bank_id(bank_id: BankId) -> Self {
+        Self::with_capabilities_and_bank_id(
+            Capabilities {
+                account_discovery: true,
+                booked_balance: true,
+                transaction_history: true,
+            },
+            bank_id,
+        )
+    }
+
     pub(super) fn with_capabilities(capabilities: Capabilities) -> Self {
+        Self::with_capabilities_and_bank_id(capabilities, BankId("synthetic-bank".into()))
+    }
+
+    fn with_capabilities_and_bank_id(capabilities: Capabilities, bank_id: BankId) -> Self {
         Self {
             state: Arc::new(Mutex::new(State {
                 calls: [0; 3],
@@ -55,6 +71,7 @@ impl SyntheticConnector {
             started: Arc::new(Notify::new()),
             calls_changed: Arc::new(Notify::new()),
             in_flight_dropped: Arc::new(AtomicBool::new(false)),
+            bank_id,
             capabilities,
         }
     }
@@ -150,6 +167,9 @@ impl SyntheticConnector {
 }
 
 impl BankConnector for SyntheticConnector {
+    fn bank_id(&self) -> &BankId {
+        &self.bank_id
+    }
     fn capabilities(&self) -> Capabilities {
         self.capabilities
     }

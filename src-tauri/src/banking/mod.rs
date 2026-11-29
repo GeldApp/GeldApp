@@ -13,6 +13,13 @@ const RETRY_BACKOFF: [Duration; 2] = [Duration::from_millis(50), Duration::from_
 /// Stable opaque identity assigned by a bank/provider; never derive identity from amount or merchant.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct OpaqueId(pub String);
+/// Stable, opaque identity for a bank. A connector is bound to one bank and must
+/// return its stable, unique ID across connector sessions. Join account data using
+/// `(bank_id, account_id)` and transaction data using
+/// `(bank_id, account_id, transaction_id)`.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct BankId(pub String);
+
 
 pub type AccountId = OpaqueId;
 pub type TransactionId = OpaqueId;
@@ -105,10 +112,14 @@ pub enum ConnectorError {
     Cancelled,
 }
 
-/// Static-dispatch provider contract. Methods must be nonblocking and cancel-safe: dropping a
-/// read future must promptly stop local work and must not leave a partially applied mutation.
+/// Static-dispatch provider contract. A connector is bound to exactly one bank;
+/// `bank_id` must return its stable, unique identity across connector sessions.
+/// Methods must be nonblocking and cancel-safe: dropping a read future must
+/// promptly stop local work and must not leave a partially applied mutation.
 /// Providers are responsible for enforcing their own finite request timeouts.
 pub trait BankConnector: Send + Sync {
+    fn bank_id(&self) -> &BankId;
+
     fn capabilities(&self) -> Capabilities;
 
     fn discover_accounts(
@@ -139,6 +150,10 @@ impl<C: BankConnector> ConnectorClient<C> {
             connector,
             cancellation,
         }
+    }
+
+    pub fn bank_id(&self) -> &BankId {
+        self.connector.bank_id()
     }
 
     pub fn capabilities(&self) -> Capabilities {
@@ -252,6 +267,27 @@ mod tests {
             connector,
             cancellation,
         )
+    }
+
+
+    #[tokio::test]
+    async fn bank_identity_scopes_repeated_discovery_of_same_account_id() {
+        let first = ConnectorClient::new(
+            SyntheticConnector::with_bank_id(BankId("bank-a".into())),
+            CancellationToken::new(),
+        );
+        let second = ConnectorClient::new(
+            SyntheticConnector::with_bank_id(BankId("bank-b".into())),
+            CancellationToken::new(),
+        );
+
+        let first_accounts = first.discover_accounts().await.unwrap();
+        let second_accounts = second.discover_accounts().await.unwrap();
+        assert_eq!(first_accounts[0].id, second_accounts[0].id);
+        assert_eq!(first.bank_id(), &BankId("bank-a".into()));
+        assert_eq!(second.bank_id(), &BankId("bank-b".into()));
+        assert_eq!(first.bank_id(), &BankId("bank-a".into()));
+        assert_eq!(second.bank_id(), &BankId("bank-b".into()));
     }
 
     #[tokio::test]
