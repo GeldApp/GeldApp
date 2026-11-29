@@ -1257,6 +1257,7 @@ dependencies = [
  "argon2",
  "base64 0.23.1",
  "block2",
+ "chrono",
  "fs2",
  "getrandom 0.4.3",
  "objc2-app-kit",
@@ -1268,6 +1269,8 @@ dependencies = [
  "tauri-plugin-wdio",
  "tauri-plugin-wdio-webdriver",
  "tempfile",
+ "tokio",
+ "tokio-util",
  "windows-sys 0.61.2",
  "zeroize",
 ]

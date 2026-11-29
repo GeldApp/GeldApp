@@ -27,6 +27,9 @@ getrandom = "0.4"
 zeroize = { version = "1", features = ["derive"] }
 base64 = "0.23"
 fs2 = "0.4"
+chrono = { version = "0.4.45", default-features = false }
+tokio = { version = "1.54.1", features = ["macros", "time"] }
+tokio-util = "0.7.19"
 tauri-plugin-wdio-webdriver = { version = "2.0.0-next.0", optional = true }
 tauri-plugin-wdio = { version = "1", optional = true }
 
@@ -40,3 +43,4 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Syste
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1.54.1", features = ["macros", "rt", "test-util", "time"] }
