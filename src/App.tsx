@@ -1,13 +1,14 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type SetStateAction } from 'react';
 import { ArrowDownLeft, ArrowUpRight, ArrowRight, ArrowLeftRight, Plus, LayoutDashboard, Wallet, ChartNoAxesCombined, Settings, Search, ChevronDown, ChevronRight, Check, X, Download, Upload, ShieldCheck, SlidersHorizontal, Ellipsis, Coffee, ShoppingBag, ShoppingBasket, TrainFront, House, Heart, Music2, CircleHelp, Landmark, Sparkles, Eye, EyeOff, LockKeyhole, FileText, CheckCheck } from 'lucide-react';
 import { categories, money, parseMoney, parseCsv, importTransactions, exportCsv, validIban, today, type Ledger, type Transaction, type Category, type Account } from './domain';
 import { demoLedger } from './demo';
-import { getVaultStatus, loadLedger, saveLedger, download, encryptBackup, decryptBackup, lockVault, setVaultBiometric, type VaultStatus } from './storage';
+import { getVaultStatus, loadLedger, saveLedger, download, encryptBackup, decryptBackup, lockVault, setVaultBiometric, vaultActivity, type VaultStatus } from './storage';
 import { VaultGate } from './Vault';
 import { defaultDataProtectionGroupDeclared } from './biometric-status';
-import { lockWithStatus } from './session';
+import { applyIfCurrent, LatestRequest, lockAfterSaves, SessionEpoch, shouldSendActivityPing, type VaultLockedEvent, type VaultSessionActiveEvent } from './session';
 import { getVersion } from '@tauri-apps/api/app';
 import { isTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import packageMetadata from '../package.json';
 type Page = 'Overview' | 'Transactions' | 'Accounts' | 'Budgets' | 'Payments' | 'Settings';
 type Modal = 'account' | 'transaction' | 'payment' | 'budget' | 'import' | 'backup' | 'restore' | null;
@@ -17,40 +18,152 @@ function CategoryIcon({category}:{category:string}) { const Icon=categoryIcons[c
 function Field({label,children}:{label:string;children:ReactNode}) { return <label className="field"><span>{label}</span>{children}</label>; }
 export default function App() {
  const [appVersion,setAppVersion]=useState(packageMetadata.version);
- const [ledger,setLedger]=useState<Ledger|null>(null); const [loadError,setLoadError]=useState(''); const [vaultStatus,setVaultStatus]=useState<VaultStatus|null>(null); const [page,setPage]=useState<Page>('Overview');
+ const [ledger,setLedgerState]=useState<Ledger|null>(null); const [loadError,setLoadError]=useState(''); const [vaultStatus,setVaultStatusState]=useState<VaultStatus|null>(null); const [page,setPage]=useState<Page>('Overview');
  const [modal,setModal]=useState<Modal>(null); const [error,setError]=useState(''); const [busy,setBusy]=useState(false); const [locking,setLocking]=useState(false); const [toast,setToast]=useState('');
  const [query,setQuery]=useState(''); const [accountFilter,setAccountFilter]=useState('all'); const [categoryFilter,setCategoryFilter]=useState('all');
- const [month,setMonth]=useState(today().slice(0,7)); const [chartRange,setChartRange]=useState('6 months'); const [hidden,setHidden]=useState(false); const [selected,setSelected]=useState<Transaction|null>(null);
+ const [month,setMonth]=useState(today().slice(0,7)); const [chartRange,setChartRange]=useState('6 months'); const [hidden,setHidden]=useState(false); const [selected,setSelected]=useState<Transaction|null>(null); const [suspendedUi,setSuspendedUi]=useState(false);
  const [saveError,setSaveError]=useState(''); const [saved,setSaved]=useState(false); const fileRef=useRef<HTMLInputElement>(null);
  const saveQueue=useRef(Promise.resolve());
  const skipNextSave=useRef(false);
+ const ledgerRef=useRef<Ledger|null>(null);
+ const vaultStatusRef=useRef<VaultStatus|null>(null);
+ const sessionRef=useRef(new SessionEpoch());
+ const statusRequestSequence=useRef(new LatestRequest());
+ const handleNativeLockRef=useRef<(event:VaultLockedEvent)=>void>(()=>{});
+ const refreshSessionRef=useRef<(loadIfNeeded:boolean)=>Promise<void>>(async()=>{});
+ const setLedger=(next:SetStateAction<Ledger|null>)=>{const value=typeof next==='function'?(next as (value:Ledger|null)=>Ledger|null)(ledgerRef.current):next;ledgerRef.current=value;setLedgerState(value);};
+ const setVaultStatus=(next:SetStateAction<VaultStatus|null>)=>{const value=typeof next==='function'?(next as (value:VaultStatus|null)=>VaultStatus|null)(vaultStatusRef.current):next;vaultStatusRef.current=value;setVaultStatusState(value);};
+ const browserPreview=Boolean(vaultStatus?.browser_preview);const vaultUnlocked=Boolean(vaultStatus?.unlocked);const vaultGeneration=vaultStatus?.generation;
  useEffect(()=>{if(isTauri())getVersion().then(setAppVersion).catch(()=>{});},[]);
- useEffect(()=>{getVaultStatus().then(async status=>{setVaultStatus(status);if(status.browser_preview||status.unlocked){const data=await loadLedger();skipNextSave.current=Boolean(data);setLedger(data||demoLedger());}}).catch(e=>setLoadError(String(e)));},[]);
- useEffect(()=>{ if(!ledger||(!vaultStatus?.browser_preview&&!vaultStatus?.unlocked))return; if(skipNextSave.current){skipNextSave.current=false;return;} setSaved(false); const snapshot=ledger; saveQueue.current=saveQueue.current.catch(()=>{}).then(()=>saveLedger(snapshot)).then(()=>{setSaved(true);setSaveError('');}).catch(()=>setSaveError('Could not save changes. Export a backup before closing.')); },[ledger,vaultStatus]);
+ useEffect(()=>{
+  let alive=true;const unlisten:(()=>void)[]=[];
+  const init=async()=>{
+   if(isTauri()){
+    const [locked,active]=await Promise.all([
+     listen<VaultLockedEvent>('vault-locked',event=>{if(alive)handleNativeLockRef.current(event.payload);}),
+     listen<VaultSessionActiveEvent>('vault-session-active',()=>{if(alive)void refreshSessionRef.current(false).catch(()=>{});}),
+    ]);
+    if(!alive){locked();active();return;}
+    unlisten.push(locked,active);
+   }
+   if(!alive)return;
+   await refreshSessionRef.current(true);
+  };
+  void init().catch(e=>{if(alive)setLoadError(String(e));});
+  return()=>{alive=false;for(const stop of unlisten)stop();statusRequestSequence.current.invalidate();sessionRef.current.invalidatePendingUiWork();};
+ },[]);
+ useEffect(()=>{
+  if(!ledger||vaultGeneration===undefined||(!browserPreview&&!vaultUnlocked))return;
+  if(skipNextSave.current){skipNextSave.current=false;return;}
+  const ticket=browserPreview?null:sessionRef.current.capture();
+  if(!browserPreview&&!ticket)return;
+  setSaved(false);const snapshot=ledger;const generation=ticket?.generation??vaultGeneration;
+  const current=()=>browserPreview||sessionRef.current.isCurrent(ticket);
+  saveQueue.current=saveQueue.current.catch(()=>{}).then(async()=>{
+   if(!current())throw new Error('stale session');
+   await saveLedger(snapshot,generation);
+  }).then(()=>{if(current()){setSaved(true);setSaveError('');}}).catch(e=>{if(current()&&(e as Error).message!=='stale session')setSaveError('Could not save changes. Export a backup before closing.');});
+ },[ledger,browserPreview,vaultUnlocked,vaultGeneration]);
  useEffect(()=>{if(!toast)return;const id=setTimeout(()=>setToast(''),4500);return()=>clearTimeout(id);},[toast]);
+ useEffect(()=>{
+  if(!isTauri()||!vaultStatus?.unlocked||!vaultStatus.session_active)return;
+  const generation=vaultStatus.generation;let lastPing=0;
+  const activity=(event:Event)=>{
+   if(!event.isTrusted||!sessionRef.current.isGenerationCurrent(generation)||!sessionRef.current.capture())return;
+   const now=performance.now();if(!shouldSendActivityPing(event.isTrusted,now,lastPing))return;lastPing=now;
+   void vaultActivity(generation).catch(()=>{void refreshSessionRef.current(false).catch(()=>{});});
+  };
+  const events=['keydown','pointerdown','wheel','touchstart'];
+  for(const name of events)window.addEventListener(name,activity,{passive:true});
+  return()=>{for(const name of events)window.removeEventListener(name,activity);};
+ },[vaultStatus?.generation,vaultStatus?.session_active,vaultStatus?.unlocked]);
+ useEffect(()=>{
+  if(!isTauri())return;
+  const reconcile=()=>{if(document.visibilityState==='visible')void refreshSessionRef.current(false).catch(()=>{});};
+  const visibility=()=>{if(document.visibilityState==='hidden')setSuspendedUi(true);else reconcile();};
+  document.addEventListener('visibilitychange',visibility);window.addEventListener('focus',reconcile);window.addEventListener('pageshow',reconcile);
+  return()=>{document.removeEventListener('visibilitychange',visibility);window.removeEventListener('focus',reconcile);window.removeEventListener('pageshow',reconcile);};
+ },[]);
  useEffect(()=>{const fn=(e:KeyboardEvent)=>{if(e.key==='Escape'){setModal(null);setSelected(null);} if((e.metaKey||e.ctrlKey)&&e.key==='k'){e.preventDefault();document.getElementById('search')?.focus();}};document.addEventListener('keydown',fn);return()=>document.removeEventListener('keydown',fn);},[]);
  useEffect(()=>{ if(!modal&&!selected)return; const prior=document.activeElement as HTMLElement|null; const dialog=document.querySelector<HTMLElement>('[role="dialog"]'); const selectors='button, input, select, textarea, [tabindex="0"]'; const focusable=()=>Array.from(dialog?.querySelectorAll<HTMLElement>(selectors)||[]).filter(el=>!el.hasAttribute('disabled')); focusable()[0]?.focus(); const trap=(e:KeyboardEvent)=>{if(e.key!=='Tab')return;const els=focusable(); const first=els[0],last=els.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last?.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first?.focus();}};document.addEventListener('keydown',trap);return()=>{document.removeEventListener('keydown',trap);prior?.focus();}; },[modal,selected]);
- async function completeUnlock() { const status=await getVaultStatus(); const data=await loadLedger(); skipNextSave.current=true; setVaultStatus(status); setLedger(data); }
- async function changeBiometric(enabled:boolean) { try { await setVaultBiometric(enabled); setVaultStatus(await getVaultStatus()); notify(enabled?'Touch ID can unlock this vault.':'Touch ID unlocking is off.'); } catch(e) { notify((e as Error).message||'Could not update Touch ID. Your passphrase still works.'); } }
- function clearUnlockedWorkspace() { setSelected(null);setModal(null);setError('');setQuery('');setAccountFilter('all');setCategoryFilter('all');setHidden(false);setLedger(null);setToast(''); }
+ function clearUnlockedWorkspace() { setSelected(null);setModal(null);setError('');setBusy(false);setLocking(false);setQuery('');setAccountFilter('all');setCategoryFilter('all');setHidden(false);setLedger(null);setToast('');setSaved(false);setSaveError('');setLoadError('');if(fileRef.current)fileRef.current.value=''; }
+ function applyStatus(status:VaultStatus) {
+  if(!status.browser_preview){
+   const result=sessionRef.current.reconcile(status);
+   if(!result.accepted)return null;
+   if(result.invalidated)clearUnlockedWorkspace();
+  }
+  setVaultStatus(status);
+  return status;
+ }
+ function handleNativeLock(event:VaultLockedEvent) {
+  if(!sessionRef.current.lock(event))return;
+  statusRequestSequence.current.invalidate();clearUnlockedWorkspace();setLocking(false);
+  setVaultStatus(current=>current?{...current,unlocked:false,generation:event.generation,lock_reason:event.reason,session_active:!['sleep','screen-sleep','session-lock','session-switch','session-inactive'].includes(event.reason)}:current);
+  void refreshSession(false).catch(()=>{});
+ }
+ async function refreshSession(loadIfNeeded:boolean) {
+  const request=statusRequestSequence.current.start();
+  const status=await getVaultStatus();
+  if(!statusRequestSequence.current.isCurrent(request))return;
+  const accepted=applyStatus(status);
+  if(!accepted)return;
+  if(status.browser_preview||status.unlocked&&status.session_active){
+   const needsLoad=!ledgerRef.current||!status.browser_preview&&(!vaultStatusRef.current||vaultStatusRef.current.generation!==status.generation);
+   if((loadIfNeeded||!ledgerRef.current)&&needsLoad){
+    const ticket=status.browser_preview?null:sessionRef.current.capture();
+    if(!status.browser_preview&&!ticket)return;
+    setLoadError('');
+    try {
+     await applyIfCurrent(loadLedger(ticket?.generation??status.generation),()=>status.browser_preview||sessionRef.current.isCurrent(ticket),(data)=>{skipNextSave.current=Boolean(data);setLedger(data||demoLedger());});
+    } catch(e) { if(status.browser_preview||sessionRef.current.isCurrent(ticket))setLoadError(String(e)); }
+   }
+  }
+  setSuspendedUi(false);
+ }
+ handleNativeLockRef.current=handleNativeLock;
+ refreshSessionRef.current=refreshSession;
+ async function completeUnlock(generation:number) {
+  const attempt=sessionRef.current.captureUnlock(generation);
+  if(!attempt)return;
+  const request=statusRequestSequence.current.start();
+  const status=await getVaultStatus();
+  if(!statusRequestSequence.current.isCurrent(request)||!sessionRef.current.isCurrent(attempt,false))return;
+  const accepted=applyStatus(status);
+  if(!accepted||status.generation!==generation||!status.unlocked||!status.session_active||!sessionRef.current.isCurrent(attempt,false))return;
+  const ticket=sessionRef.current.capture();
+  if(!ticket)return;
+  setLoadError('');
+  await applyIfCurrent(loadLedger(generation),()=>sessionRef.current.isCurrent(ticket),(data)=>{skipNextSave.current=true;setLedger(data);});
+ }
+ async function changeBiometric(enabled:boolean) { const ticket=sessionRef.current.capture();if(!ticket)return;try { await setVaultBiometric(enabled,ticket.generation);if(!sessionRef.current.isCurrent(ticket))return;await refreshSession(false);if(sessionRef.current.isCurrent(ticket))notify(enabled?'Touch ID can unlock this vault.':'Touch ID unlocking is off.'); } catch(e) { if(sessionRef.current.isCurrent(ticket))notify((e as Error).message||'Could not update Touch ID. Your passphrase still works.'); } }
+ function captureUiWork() { const browser=vaultStatusRef.current?.browser_preview===true;const ticket=browser?null:sessionRef.current.capture();return {ticket,current:()=>browser||sessionRef.current.isCurrent(ticket)}; }
  async function lockSession() {
-  if(!ledger)return;
+  const ticket=sessionRef.current.capture();const currentLedger=ledgerRef.current;if(!currentLedger||!ticket)return;
   setLocking(true);
-  let nativeLocked=false;
   try {
-   const status=await lockWithStatus(saveQueue.current,()=>saveLedger(ledger),lockVault,()=>{nativeLocked=true;clearUnlockedWorkspace();setVaultStatus(current=>current?{...current,unlocked:false}:current);},getVaultStatus);
+   const completed=await lockAfterSaves(()=>sessionRef.current.isCurrent(ticket),saveQueue.current,()=>{
+    const latest=ledgerRef.current;if(!latest||!sessionRef.current.isCurrent(ticket))return Promise.reject(new Error('The vault locked before the final save.'));
+    return saveLedger(latest,ticket.generation);
+   },()=>lockVault(ticket.generation),()=>{
+    if(!sessionRef.current.lock({generation:ticket.generation+1,reason:'manual'}))return;
+    statusRequestSequence.current.invalidate();clearUnlockedWorkspace();setLocking(false);
+    setVaultStatus(current=>current?{...current,unlocked:false,generation:ticket.generation+1,lock_reason:'manual'}:current);
+   });
+   if(!completed){setLocking(false);return;}
    setSaveError('');setLocking(false);
-   if(status)setVaultStatus(status);else notify('Vault is locked. Its status could not refresh; restart GeldApp to continue.');
+   await refreshSession(false);
   } catch(e) {
    setLocking(false);
-   if(nativeLocked) { clearUnlockedWorkspace();setVaultStatus(current=>current?{...current,unlocked:false}:current);notify('Vault is locked. Its status could not refresh; restart GeldApp to continue.'); }
-   else { setSaveError('Could not finish locking; the vault remains open.');notify((e as Error).message||'Could not save and lock the vault.'); }
+   if(!sessionRef.current.isCurrent(ticket)){return;}
+   setSaveError('Could not finish locking; the vault remains open.');notify((e as Error).message||'Could not save and lock the vault.');
   }
  }
  const tx=useMemo(()=>ledger?.transactions.filter(t=>(accountFilter==='all'||t.accountId===accountFilter)&&(categoryFilter==='all'||t.category===categoryFilter)&&t.date.startsWith(month)&&`${t.merchant} ${t.note} ${t.category}`.toLowerCase().includes(query.toLowerCase())).sort((a,b)=>b.date.localeCompare(a.date)) || [],[ledger,query,accountFilter,categoryFilter,month]);
  if(loadError)return <div className="loading"><LockKeyhole/><h1>Your data needs attention.</h1><p>GeldApp could not read the saved ledger. It has been left untouched.</p><code>{loadError}</code></div>;
+ if(suspendedUi&&isTauri())return <div className="loading"><LockKeyhole/><h1>Securing your workspace.</h1><p>Checking vault status before showing your data.</p></div>;
  if(!vaultStatus)return <div className="loading"><span className="brand-symbol">g</span><p>Making room for clarity…</p></div>;
- if(!vaultStatus.browser_preview&&!vaultStatus.unlocked)return <VaultGate status={vaultStatus} onUnlocked={completeUnlock}/>;
+ if(!vaultStatus.browser_preview&&!vaultStatus.unlocked)return <VaultGate status={vaultStatus} onUnlocked={completeUnlock} isGenerationCurrent={generation=>sessionRef.current.isGenerationCurrent(generation)} reconcileStatus={()=>refreshSession(false)}/>;
  if(!ledger)return <div className="loading"><span className="brand-symbol">g</span><p>Making room for clarity…</p></div>;
  const monthTx=ledger.transactions.filter(t=>t.date.startsWith(month));
  const income=monthTx.filter(t=>t.amount>0&&t.category!=='Transfers').reduce((s,t)=>s+t.amount,0);
@@ -75,10 +188,23 @@ export default function App() {
   }catch(e){setError((e as Error).message);}
  }
  async function importFile(event:FormEvent<HTMLFormElement>) {
-  event.preventDefault();if(!ledger)return;setBusy(true);setError('');const f=new FormData(event.currentTarget);const file=fileRef.current?.files?.[0];
-  try {if(!file)throw new Error('Choose a file first.');if(file.size>15_000_000)throw new Error('Choose a file smaller than 15 MB.');const raw=await file.text();if(modal==='restore'){const restored=await decryptBackup(raw,String(f.get('password')));setLedger(restored);notify('Backup restored.');}else{const result=importTransactions(ledger,parseCsv(raw,String(f.get('account'))));setLedger(result.ledger);notify(`${result.added} transactions imported. Duplicates skipped.`);}setModal(null);}catch(e){setError((e as Error).message);}finally{setBusy(false);}
+  event.preventDefault();const snapshot=ledgerRef.current;if(!snapshot)return;const work=captureUiWork();if(!work.current())return;setBusy(true);setError('');const f=new FormData(event.currentTarget);let raw='';let password='';const file=fileRef.current?.files?.[0];f.delete('file');
+  try {
+   if(!file)throw new Error('Choose a file first.');if(file.size>15_000_000)throw new Error('Choose a file smaller than 15 MB.');
+   raw=await file.text();if(!work.current())return;
+   if(modal==='restore'){
+    password=String(f.get('password'));f.delete('password');const restored=await decryptBackup(raw,password);raw='';password='';if(!work.current())return;
+    setLedger(restored);notify('Backup restored.');
+   }else{
+    const result=importTransactions(snapshot,parseCsv(raw,String(f.get('account'))));if(!work.current())return;
+    raw='';
+    setLedger(result.ledger);notify(`${result.added} transactions imported. Duplicates skipped.`);
+   }
+   setModal(null);
+  }catch(e){raw='';password='';if(work.current())setError((e as Error).message);}
+  finally{raw='';password='';if(work.current())setBusy(false);}
  }
- async function backup(event:FormEvent<HTMLFormElement>) {event.preventDefault();setBusy(true);setError('');try{const f=new FormData(event.currentTarget);if(f.get('password')!==f.get('confirm'))throw new Error('Passphrases do not match.');download(`GeldApp-${today()}.geld`,await encryptBackup(ledger!,String(f.get('password'))));setModal(null);notify('Encrypted backup downloaded. Keep your passphrase safe.');}catch(e){setError((e as Error).message);}finally{setBusy(false);}}
+ async function backup(event:FormEvent<HTMLFormElement>) {event.preventDefault();const snapshot=ledgerRef.current;const work=captureUiWork();if(!snapshot||!work.current())return;setBusy(true);setError('');let password='';let confirmation='';const f=new FormData(event.currentTarget);try{password=String(f.get('password'));confirmation=String(f.get('confirm'));f.delete('password');f.delete('confirm');if(password!==confirmation)throw new Error('Passphrases do not match.');const encrypted=await encryptBackup(snapshot,password);password='';confirmation='';if(!work.current())return;download(`GeldApp-${today()}.geld`,encrypted);setModal(null);notify('Encrypted backup downloaded. Keep your passphrase safe.');}catch(e){password='';confirmation='';if(work.current())setError((e as Error).message);}finally{password='';confirmation='';if(work.current())setBusy(false);}}
  function transactionList(list:Transaction[],compact=false) {return <div className="transaction-list">{!list.length?<div className="empty"><Search size={30}/><h3>No transactions here.</h3><p>Try another month or filter, or import your first CSV.</p><button className="button secondary" onClick={()=>open('import')}>Import transactions</button></div>:<><div className="table-head"><span>TRANSACTION</span><span>CATEGORY</span><span>AMOUNT</span></div>{list.slice(0,compact?5:500).map(t=><button className="transaction" key={t.id} onClick={()=>{setSelected(t);setError('');}}><span className="merchant"><CategoryIcon category={t.category}/><span><strong>{t.merchant}</strong><small>{new Date(t.date+'T12:00:00').toLocaleDateString('en-GB',{day:'numeric',month:'short'})} <span className="dot">·</span> {ledger!.accounts.find(a=>a.id===t.accountId)?.name}</small></span></span><span className="category-chip">{t.category}</span><strong className={t.amount>0?'positive':''}>{t.amount>0?'+':''}{display(t.amount)}</strong></button>)}{!compact&&list.length>500&&<p className="muted">Showing 500 of {list.length} results. Narrow your search to see more.</p>}</>}</div>}
  function budgetCard(full=false){return <section className="panel budget-panel"><div className="section-heading"><div><h2>{full?'Monthly budgets':'A little room to live'}</h2><p>{full?`Your plan for ${monthTitle}`:'Your budgets, looking good.'}</p></div><button className="icon-button" aria-label="Add or edit budget" onClick={()=>open('budget')}><Plus size={19}/></button></div><div className="budget-items">{ledger!.budgets.map(b=>{const amount=spent(b.category),percent=Math.min(100,amount/b.limit*100);return <button key={b.id} className="budget-item" onClick={()=>{setCategoryFilter(b.category);setPage('Transactions');}}><div className="budget-label"><span>{b.category}</span><span><strong>{display(amount,false)}</strong> <span className="muted">/ {display(b.limit,false)}</span></span></div><div className={`progress ${categoryColors[b.category]}`}><span style={{width:`${percent}%`}}/></div>{full&&<small className={amount>b.limit?'negative':'muted'}>{amount>b.limit?`${display(amount-b.limit)} over budget`:`${display(b.limit-amount)} left this month`}</small>}</button>;})}{!ledger!.budgets.length&&<p className="muted">Set a monthly budget to give your spending some direction.</p>}</div>{!full&&<button className="text-button budget-link" onClick={()=>navigate('Budgets')}>All budgets <ArrowRight size={16}/></button>}</section>}
  const accountSelect=<select name="account" required defaultValue={accountFilter==='all'?ledger.accounts[0]?.id:accountFilter}>{ledger.accounts.map(a=><option value={a.id} key={a.id}>{a.name} · {a.bank}</option>)}</select>;
@@ -93,7 +219,7 @@ export default function App() {
    <div className="overview-bottom"><section className="panel recent-panel"><div className="section-heading"><div><h2>The latest little things</h2><p>Your recent activity, all in one place.</p></div><button className="text-button" onClick={()=>navigate('Transactions')}>All transactions <ArrowRight size={16}/></button></div>{transactionList(tx,true)}</section><section className="accounts-panel"><div className="section-heading"><h2>Your pockets</h2><button className="icon-button" aria-label="View all accounts" onClick={()=>navigate('Accounts')}><ArrowUpRight size={19}/></button></div>{ledger.accounts.map(a=><button className="pocket" key={a.id} onClick={()=>{setPage('Transactions');setAccountFilter(a.id);}}><span className={`bank-logo ${a.color}`}>{a.bank==='N26'?'N26':a.bank==='ING'?'ing':a.kind==='Cash'?<Wallet size={20}/>:a.bank.slice(0,2)}</span><span className="pocket-name"><strong>{a.name}</strong><small>{a.bank} · {a.kind}</small></span><strong>{display(a.balance)}</strong></button>)}<button className="add-account" onClick={()=>open('account')}><Plus size={16}/>Add an account</button><div className="pockets-foot"><LockKeyhole size={13}/> A home for every euro.</div></section></div>
    <div className="page-footer"><span className="footer-flower">✳</span>A good day to feel good about your money.<span>Made for a little more peace of mind.</span></div>
   </>}
-  {page==='Transactions'&&<section className="panel full-panel"><div className="transaction-toolbar"><label className="search-box"><Search size={18}/><input id="search" aria-label="Search transactions" placeholder="Search transactions…" value={query} onChange={e=>setQuery(e.target.value)}/><kbd>⌘ K</kbd></label><div className="filter-controls"><SlidersHorizontal size={17}/><select aria-label="Filter account" value={accountFilter} onChange={e=>setAccountFilter(e.target.value)}><option value="all">All accounts</option>{ledger.accounts.map(a=><option key={a.id} value={a.id}>{a.name}</option>)}</select><select aria-label="Filter category" value={categoryFilter} onChange={e=>setCategoryFilter(e.target.value)}><option value="all">All categories</option>{categories.map(c=><option key={c}>{c}</option>)}</select><button className="icon-button" aria-label="Import CSV" onClick={()=>open('import')}><Upload size={18}/></button><button className="icon-button" aria-label="Export filtered CSV" onClick={()=>{download('GeldApp-transactions.csv',exportCsv(tx),'text/csv');notify('Filtered transactions exported.');}}><Download size={18}/></button></div></div><div className="result-summary"><span>{tx.length} transactions · {monthTitle}</span><span>Total <strong>{display(tx.reduce((s,t)=>s+t.amount,0))}</strong></span></div>{transactionList(tx)}</section>}
+  {page==='Transactions'&&<section className="panel full-panel"><div className="transaction-toolbar"><label className="search-box"><Search size={18}/><input id="search" aria-label="Search transactions" placeholder="Search transactions…" value={query} onChange={e=>setQuery(e.target.value)}/><kbd>⌘ K</kbd></label><div className="filter-controls"><SlidersHorizontal size={17}/><select aria-label="Filter account" value={accountFilter} onChange={e=>setAccountFilter(e.target.value)}><option value="all">All accounts</option>{ledger.accounts.map(a=><option key={a.id} value={a.id}>{a.name}</option>)}</select><select aria-label="Filter category" value={categoryFilter} onChange={e=>setCategoryFilter(e.target.value)}><option value="all">All categories</option>{categories.map(c=><option key={c}>{c}</option>)}</select><button className="icon-button" aria-label="Import CSV" onClick={()=>open('import')}><Upload size={18}/></button><button className="icon-button" aria-label="Export filtered CSV" onClick={()=>{const work=captureUiWork();if(!work.current())return;const csv=exportCsv(tx);if(!work.current())return;download('GeldApp-transactions.csv',csv,'text/csv');notify('Filtered transactions exported.');}}><Download size={18}/></button></div></div><div className="result-summary"><span>{tx.length} transactions · {monthTitle}</span><span>Total <strong>{display(tx.reduce((s,t)=>s+t.amount,0))}</strong></span></div>{transactionList(tx)}</section>}
   {page==='Accounts'&&<><div className="accounts-grid">{ledger.accounts.map(a=><section className={`account-card ${a.color}`} key={a.id}><div className="account-card-top"><span className="account-bank">{a.bank}</span><span className="tag">Manual account</span></div><h2>{a.name}</h2><p>{a.kind}</p><div className="account-card-value">{display(a.balance)}</div><div className="account-card-bottom"><span>{a.iban?`•••• ${a.iban.replace(/\s/g,'').slice(-4)}`:'Offline · EUR'}</span><button aria-label={`View ${a.name} transactions`} onClick={()=>{setAccountFilter(a.id);setPage('Transactions');}}><ArrowUpRight size={21}/></button></div></section>)}</div><div className="info-strip"><Landmark size={23}/><div><strong>A starting point for your real world.</strong><p>Accounts are manual in this version. Import a CSV or record transactions to update their balances.</p></div><button className="button secondary" onClick={()=>open('import')}><Upload size={16}/>Import CSV</button></div></>}
   {page==='Budgets'&&<div className="budgets-layout">{budgetCard(true)}<section className="panel spending-panel"><div className="section-heading"><div><h2>Where it all goes</h2><p>{monthTitle} · Spending by category</p></div></div><div className="spending-total"><small>Total spent</small><strong>{display(spending)}</strong></div>{categories.filter(c=>spent(c)>0&&c!=='Transfers').sort((a,b)=>spent(b)-spent(a)).map(c=><div className="spending-row" key={c}><CategoryIcon category={c}/><span>{c}</span><strong>{display(spent(c))}</strong><small>{spending?Math.round(spent(c)/spending*100):0}%</small></div>)}{spending===0&&<p className="muted">No spending recorded this month.</p>}</section></div>}
   {page==='Payments'&&<section className="panel full-panel"><div className="section-heading"><div><h2>Your payment drafts</h2><p>Prepare now. Connect your bank later.</p></div><span className="tag">Drafts only</span></div><div className="notice"><ShieldCheck size={18}/><span>GeldApp cannot send payments yet. Drafts do not change account balances.</span></div>{ledger.drafts.length?ledger.drafts.map(d=><div className="draft" key={d.id}><span className="merchant-icon mint"><ArrowUpRight size={20}/></span><div><strong>{d.recipient}</strong><small>{d.iban} · {d.reference||'No reference'}</small></div><strong>{display(d.amount)}</strong><button className="icon-button" aria-label={`Delete draft for ${d.recipient}`} onClick={()=>{setLedger({...ledger,drafts:ledger.drafts.filter(x=>x.id!==d.id)});notify('Draft deleted.');}}><X size={17}/></button></div>):<div className="empty payment-empty"><div className="empty-illustration"><ArrowUpRight size={44}/><span>✳</span></div><h2>Good things start with a plan.</h2><p>Save a recipient, amount, and reference.<br/>Your next payment will be ready when you are.</p><button className="button primary" onClick={()=>open('payment')}><Plus size={17}/>Create your first draft</button></div>}</section>}

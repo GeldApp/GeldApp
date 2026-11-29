@@ -1,30 +1,123 @@
 import { describe, expect, it, vi } from 'vitest';
-import { lockWithStatus } from './session';
+import { applyIfCurrent, LatestRequest, lockAfterSaves, SessionEpoch, shouldSendActivityPing } from './session';
 
-describe('lockWithStatus', () => {
-  it('clears the unlocked view immediately after native lock even if status refresh fails', async () => {
+const unlocked = (generation: number) => ({ generation, session_active: true, unlocked: true });
+const locked = (generation: number) => ({ generation, session_active: true, unlocked: false });
+
+describe('SessionEpoch', () => {
+  it('invalidates outstanding loads when a newer lock generation arrives', async () => {
+    const session = new SessionEpoch();
+    session.reconcile(unlocked(7));
+    const ticket = session.capture();
+    let resolveLoad!: (value: string) => void;
+    const load = new Promise<string>((resolve) => { resolveLoad = resolve; });
+    const apply = vi.fn();
+
+    const completion = applyIfCurrent(load, () => session.isCurrent(ticket), apply);
+    expect(session.lock({ generation: 8, reason: 'idle' })).toBe(true);
+    resolveLoad('decrypted ledger');
+
+    await expect(completion).resolves.toBe(false);
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('rejects an unlock completion from before a session lock', () => {
+    const session = new SessionEpoch();
+    session.reconcile(locked(3));
+    const attempt = session.captureUnlock(3);
+
+    expect(session.lock({ generation: 4, reason: 'session-lock' })).toBe(true);
+    expect(session.isCurrent(attempt, false)).toBe(false);
+  });
+
+  it('ignores stale status and delayed lock events from a prior unlock in the same generation', () => {
+    const session = new SessionEpoch();
+    session.reconcile(unlocked(9));
+
+    expect(session.reconcile(locked(8)).accepted).toBe(false);
+    expect(session.lock({ generation: 9, reason: 'idle' })).toBe(false);
+    expect(session.capture()).not.toBeNull();
+  });
+
+  it('reconciles missed lock events on resume before allowing old work to apply', () => {
+    const session = new SessionEpoch();
+    session.reconcile(unlocked(10));
+    const ticket = session.capture();
+
+    const result = session.reconcile(locked(11));
+    expect(result.accepted).toBe(true);
+    expect(result.invalidated).toBe(true);
+    expect(result.becameLocked).toBe(true);
+    expect(session.isCurrent(ticket)).toBe(false);
+  });
+});
+
+describe('LatestRequest', () => {
+  it('rejects an older same-generation status response after a newer request starts', () => {
+    const requests = new LatestRequest();
+    const focusRefresh = requests.start();
+    const sessionActiveRefresh = requests.start();
+
+    expect(requests.isCurrent(focusRefresh)).toBe(false);
+    expect(requests.isCurrent(sessionActiveRefresh)).toBe(true);
+    requests.invalidate();
+    expect(requests.isCurrent(sessionActiveRefresh)).toBe(false);
+  });
+});
+
+describe('activity signal', () => {
+  it('ignores synthetic events and throttles trusted input', () => {
+    expect(shouldSendActivityPing(false, 20_000, 0)).toBe(false);
+    expect(shouldSendActivityPing(true, 5_000, 0)).toBe(false);
+    expect(shouldSendActivityPing(true, 10_000, 0)).toBe(true);
+    expect(shouldSendActivityPing(true, 19_999, 10_000)).toBe(false);
+    expect(shouldSendActivityPing(true, 20_000, 10_000)).toBe(true);
+  });
+});
+
+describe('lockAfterSaves', () => {
+  it('drains queued writes, saves the latest snapshot, then locks', async () => {
     const events: string[] = [];
-    const result = await lockWithStatus(
+    const result = await lockAfterSaves(
+      () => true,
       Promise.resolve().then(() => events.push('drained')),
       async () => { events.push('saved'); },
       async () => { events.push('locked'); },
       () => { events.push('cleared'); },
-      async () => { events.push('status'); throw new Error('status unavailable'); },
     );
 
-    expect(result).toBeNull();
-    expect(events).toEqual(['drained', 'saved', 'locked', 'cleared', 'status']);
+    expect(result).toBe(true);
+    expect(events).toEqual(['drained', 'saved', 'locked', 'cleared']);
   });
 
-  it('keeps the workspace open when the final save fails', async () => {
+  it('does not save or call native lock if a forced lock invalidates the pending drain', async () => {
+    const events: string[] = [];
+    let current = true;
+    let resolveDrain!: () => void;
+    const drain = new Promise<void>((resolve) => { resolveDrain = resolve; });
+    const save = vi.fn(async () => { events.push('saved'); });
+    const lock = vi.fn(async () => { events.push('locked'); });
+    const operation = lockAfterSaves(() => current, drain, save, lock, () => events.push('cleared'));
+
+    current = false;
+    events.push('native-auto-lock-cleared');
+    resolveDrain();
+
+    await expect(operation).resolves.toBe(false);
+    expect(events).toEqual(['native-auto-lock-cleared']);
+    expect(save).not.toHaveBeenCalled();
+    expect(lock).not.toHaveBeenCalled();
+  });
+
+  it('keeps the workspace open when a user-requested final save fails', async () => {
     const clear = vi.fn();
     const lock = vi.fn();
-    await expect(lockWithStatus(
+    await expect(lockAfterSaves(
+      () => true,
       Promise.resolve(),
       async () => { throw new Error('disk full'); },
       lock,
       clear,
-      async () => ({ unlocked: false }),
     )).rejects.toThrow('disk full');
     expect(lock).not.toHaveBeenCalled();
     expect(clear).not.toHaveBeenCalled();
