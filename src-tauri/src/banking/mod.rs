@@ -20,7 +20,6 @@ pub struct OpaqueId(pub String);
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct BankId(pub String);
 
-
 pub type AccountId = OpaqueId;
 pub type TransactionId = OpaqueId;
 
@@ -268,7 +267,6 @@ mod tests {
             cancellation,
         )
     }
-
 
     #[tokio::test]
     async fn bank_identity_scopes_repeated_discovery_of_same_account_id() {
