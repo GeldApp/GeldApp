@@ -252,11 +252,17 @@ async fn e2e_os_event(
     reason: String,
     active: bool,
 ) -> Result<(), String> {
-    if !["sleep", "session-lock"].contains(&reason.as_str()) {
+    if !["idle", "sleep", "session-lock"].contains(&reason.as_str()) {
         return Err("Unsupported isolated lifecycle event".into());
     }
     let session = state.0.clone();
-    publish_os_activity(&app, &session, &reason, active);
+    if reason == "idle" {
+        let event = session.lock_for_reason("idle", true);
+        app.emit("vault-locked", event)
+            .map_err(|_| "Could not notify the interface that the vault locked".to_string())?;
+    } else {
+        publish_os_activity(&app, &session, &reason, active);
+    }
     Ok(())
 }
 

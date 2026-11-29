@@ -85,6 +85,7 @@ struct SessionState {
     lock_reason: Option<String>,
     last_activity: Instant,
     key: Option<Zeroizing<[u8; 32]>>,
+    pending_lock_event: Option<LockEvent>,
 }
 
 impl SessionState {
@@ -98,6 +99,7 @@ impl SessionState {
             lock_reason: None,
             last_activity: Instant::now(),
             key: None,
+            pending_lock_event: None,
         }
     }
 }
@@ -151,12 +153,20 @@ impl VaultSession {
         if state.key.is_none() {
             return Err("Vault is locked.".into());
         }
+        if state.last_activity.elapsed() >= IDLE_TIMEOUT {
+            let event = lock_state(&mut state, "idle");
+            state.pending_lock_event = Some(event);
+            return Err("Vault locked after inactivity.".into());
+        }
         state.last_activity = Instant::now();
         Ok(())
     }
 
     pub fn enforce_idle_timeout(&self) -> Option<LockEvent> {
         let mut state = self.state.lock().ok()?;
+        if state.pending_lock_event.is_some() {
+            return state.pending_lock_event.take();
+        }
         if !state.session_active
             || state.key.is_none()
             || state.last_activity.elapsed() < IDLE_TIMEOUT
@@ -195,7 +205,7 @@ impl VaultSession {
             .unwrap_or((u32::MAX, false))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "e2e"))]
     pub fn lock_for_reason(&self, reason: &str, session_active: bool) -> LockEvent {
         let mut state = self.state.lock().expect("Vault session is unavailable");
         if session_active
@@ -218,19 +228,30 @@ impl VaultSession {
     }
 
     fn check_generation(&self, expected: u32) -> Result<(), String> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| "Vault session is unavailable".to_string())?;
-        check_state(&state, expected)
-    }
-
-    fn key_for_generation(&self, expected: u32) -> Result<Zeroizing<[u8; 32]>, String> {
-        let state = self
+        let mut state = self
             .state
             .lock()
             .map_err(|_| "Vault session is unavailable".to_string())?;
         check_state(&state, expected)?;
+        if state.key.is_some() && state.last_activity.elapsed() >= IDLE_TIMEOUT {
+            let event = lock_state(&mut state, "idle");
+            state.pending_lock_event = Some(event);
+            return Err("Vault locked after inactivity.".into());
+        }
+        Ok(())
+    }
+
+    fn key_for_generation(&self, expected: u32) -> Result<Zeroizing<[u8; 32]>, String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "Vault session is unavailable".to_string())?;
+        check_state(&state, expected)?;
+        if state.key.is_some() && state.last_activity.elapsed() >= IDLE_TIMEOUT {
+            let event = lock_state(&mut state, "idle");
+            state.pending_lock_event = Some(event);
+            return Err("Vault locked after inactivity.".into());
+        }
         let Some(key) = state.key.as_ref() else {
             return Err("Vault is locked.".into());
         };
@@ -255,19 +276,21 @@ impl VaultSession {
             .lock()
             .map_err(|_| "Vault is busy".to_string())?;
         let envelope = read_vault(directory).ok();
+        let biometric_available = platform_biometry_available();
+        let biometric_signing_entitlements = platform_biometric_signing_entitlements();
+        let biometric_supported = cfg!(target_os = "macos");
         let state = self
             .state
             .lock()
             .map_err(|_| "Vault session is unavailable".to_string())?;
-        let biometric_supported = cfg!(target_os = "macos");
         Ok(Status {
             vault_exists: vault_exists(directory),
             unlocked: state.key.is_some(),
             legacy_files: legacy_files(directory),
             biometric_enabled: envelope.as_ref().is_some_and(|v| v.biometric_enabled),
-            biometric_available: platform_biometry_available(),
+            biometric_available,
             biometric_supported,
-            biometric_signing_entitlements: platform_biometric_signing_entitlements(),
+            biometric_signing_entitlements,
             previous_vault_exists: previous_path(directory).is_file(),
             generation: state.generation,
             session_active: state.session_active,
@@ -644,6 +667,7 @@ fn lock_state(state: &mut SessionState, reason: &str) -> LockEvent {
     state.generation = state.generation.wrapping_add(1);
     state.key = None;
     state.lock_reason = Some(reason.to_owned());
+    state.pending_lock_event = None;
     LockEvent {
         generation: state.generation,
         reason: reason.to_owned(),
@@ -1159,6 +1183,7 @@ mod tests {
         session.save_at(0, directory.path(), committed).unwrap();
         session.state.lock().unwrap().last_activity = Instant::now() - IDLE_TIMEOUT;
 
+        assert!(session.record_activity(0).is_err());
         let event = session.enforce_idle_timeout().unwrap();
         assert_eq!(event.reason, "idle");
         assert_eq!(event.generation, 1);
