@@ -7,7 +7,6 @@ use chrono::NaiveDate;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
-const MAX_ATTEMPTS: usize = 3;
 const RETRY_BACKOFF: [Duration; 2] = [Duration::from_millis(50), Duration::from_millis(100)];
 
 /// Stable opaque identity assigned by a bank/provider; never derive identity from amount or merchant.
@@ -217,15 +216,14 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, ConnectorError>>,
 {
-    for attempt in 0..MAX_ATTEMPTS {
+    for delay in RETRY_BACKOFF.iter().copied() {
         let result = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(ConnectorError::Cancelled),
             result = async { operation().await } => result,
         };
         match result {
-            Err(ConnectorError::Transient(_)) if attempt + 1 < MAX_ATTEMPTS => {
-                let delay = RETRY_BACKOFF[attempt];
+            Err(ConnectorError::Transient(_)) => {
                 tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => return Err(ConnectorError::Cancelled),
@@ -235,7 +233,11 @@ where
             result => return result,
         }
     }
-    unreachable!("the bounded attempt loop always returns")
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(ConnectorError::Cancelled),
+        result = async { operation().await } => result,
+    }
 }
 
 #[cfg(test)]
