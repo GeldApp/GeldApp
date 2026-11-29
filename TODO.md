@@ -38,7 +38,7 @@ Release gate: encrypted storage and recovery verified, critical/high review find
 
 References: [account types and banking features](https://moneymoney.app/), [balances, history and pending entries](https://moneymoney.app/help/).
 
-- [ ] **BANK-01** — Connector interface with supported capabilities, typed errors, retries, cancellation and synthetic connector fixtures.
+- [x] **BANK-01 · Implemented native foundation** — Capability-gated read-only connector contract, typed secret-free errors, bounded retries, cancellation and synthetic fixtures. No real-bank access, transport, credentials, payments, Tauri commands or ledger integration.
 - [ ] **BANK-02** — FinTS/HBCI account discovery and read-only balances/history. Publish a tested bank matrix instead of a blanket compatibility claim.
 - [ ] **BANK-03** — TAN/SCA challenges, decoupled approval, expired consent and user cancellation. Keep provider secrets native.
 - [ ] **BANK-04** — Optional PSD2 provider integration: explicit consent, renewal/revocation, account access scope and transparent provider data flow.

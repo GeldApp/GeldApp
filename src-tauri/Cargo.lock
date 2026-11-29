@@ -1256,6 +1256,7 @@ dependencies = [
  "aes-gcm",
  "argon2",
  "base64 0.23.1",
+ "chrono",
  "fs2",
  "getrandom 0.4.3",
  "serde",
@@ -1265,6 +1266,8 @@ dependencies = [
  "tauri-plugin-wdio",
  "tauri-plugin-wdio-webdriver",
  "tempfile",
+ "tokio",
+ "tokio-util",
  "zeroize",
 ]
 
