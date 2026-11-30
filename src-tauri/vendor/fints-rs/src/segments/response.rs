@@ -231,6 +231,9 @@ pub(crate) fn parse_hiupd(seg: &RawSegment) -> Option<SepaAccount> {
     let account_number = acct_deg.get_str(0);
     let sub_account = acct_deg.get_str(1);
     let blz = acct_deg.get_str(3);
+    if [0, 2, 3].iter().any(|&i| acct_deg.get(i).as_str().map_or(true, str::is_empty)) {
+        return None;
+    }
 
     // IBAN and BIC might be at the end of the segment or in specific positions.
     // Some banks put IBAN at DEG index ~10+, so we scan all DEGs heuristically.
@@ -275,7 +278,7 @@ fn parse_unsigned_amount(value: &str) -> Option<Decimal> {
     if !digit_seen {
         return None;
     }
-    Decimal::from_str(&value.replace(',', ".")).ok()
+    Decimal::from_str_exact(&value.replace(',', ".")).ok()
 }
 
 /// Parse HISAL (balance response).
@@ -1052,5 +1055,25 @@ mod tests {
         )).unwrap();
         assert_eq!(balance.amount, Decimal::new(-1200, 2));
         assert_eq!(balance.currency.as_str(), "EUR");
+    }
+
+    #[test]
+    fn hiupd_requires_all_mandatory_account_fields() {
+        for account in ["::280:12345678", "1:::12345678", "1::280:", "1", ""] {
+            let segment = format!("HIUPD:1:6+{account}+customer'");
+            assert!(parse_hiupd(&parse_segment(&segment)).is_none(), "{account}");
+        }
+        assert!(parse_hiupd(&parse_segment("HIUPD:1:6+1::280:12345678+customer'")).is_some());
+    }
+
+    #[test]
+    fn hisal_rejects_amounts_that_cannot_be_represented_exactly() {
+        for segment in [
+            "HISAL:1:7+account+name+EUR+C:0,12345678901234567890123456789:EUR:20260315'",
+            "HISAL:1:7+account+name+EUR+C:1:EUR:20260315+C:0,12345678901234567890123456789:EUR:20260315'",
+            "HISAL:1:7+account+name+EUR+C:79228162514264337593543950336:EUR:20260315'",
+        ] {
+            assert!(parse_hisal(&parse_segment(segment)).is_none(), "{segment}");
+        }
     }
 }

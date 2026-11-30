@@ -268,10 +268,11 @@ impl Response {
     /// Check for fatal errors. Returns `Ok(())` if no errors.
     pub fn check_errors(&self) -> Result<()> {
         if let Some(code) = self.all_codes().find(|code| {
-            matches!(code.kind, ResponseCodeKind::PinWrong | ResponseCodeKind::PinInvalid | ResponseCodeKind::AccountLocked)
+            matches!(code.kind, ResponseCodeKind::PinWrong | ResponseCodeKind::PinInvalid | ResponseCodeKind::AccountLocked | ResponseCodeKind::AuthenticationMissing)
         }) {
             return Err(match code.kind {
                 ResponseCodeKind::AccountLocked => FinTSError::AccountLocked,
+                ResponseCodeKind::AuthenticationMissing => FinTSError::Auth(code.text.clone()),
                 _ => FinTSError::PinWrong,
             });
         }
@@ -853,6 +854,57 @@ impl Account {
     pub fn bic(&self) -> &str { self.bic.as_str() }
 }
 
+// A domestic KTO can identify a German IBAN only when its account number and
+// bank code match the IBAN's BBAN. A sub-account cannot be inferred from it.
+fn kto_matches_account(number: &str, sub_account: &str, country: &str, blz: &str, account: &Account) -> bool {
+    let iban = account.iban().as_bytes();
+    if iban.len() != 22 || &iban[..2] != b"DE" || !iban[2..].iter().all(u8::is_ascii_digit)
+        || country != "280" || blz.len() != 8 || blz.as_bytes() != &iban[4..12]
+        || number.is_empty() || number.len() > 10 || !number.bytes().all(|b| b.is_ascii_digit())
+        || !sub_account.is_empty()
+    {
+        return false;
+    }
+    let bban_number = &iban[12..];
+    bban_number[..10 - number.len()].iter().all(|b| *b == b'0')
+        && &bban_number[10 - number.len()..] == number.as_bytes()
+}
+
+fn hisal_matches_account(seg: &RawSegment, account: &Account) -> bool {
+    let group = seg.deg(1);
+    if group.0.iter().any(|element| matches!(element, parser::DataElement::Binary(_))) {
+        return false;
+    }
+    let first = group.get_str(0);
+    let second = group.get_str(1);
+    if first == account.iban() {
+        if second != account.bic() || group.len() > 6 {
+            return false;
+        }
+        let number = group.get_str(2);
+        let sub_account = group.get_str(3);
+        let country = group.get_str(4);
+        let blz = group.get_str(5);
+        if !sub_account.is_empty() {
+            return false;
+        }
+        if number.is_empty() && country.is_empty() && blz.is_empty() {
+            return true;
+        }
+        let iban = account.iban().as_bytes();
+        if iban.len() != 22 || &iban[..2] != b"DE" || !iban[2..].iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+        (country.is_empty() || country == "280")
+            && (blz.is_empty() || blz.as_bytes() == &iban[4..12])
+            && (number.is_empty() || kto_matches_account(&number, "", "280", &account.iban()[4..12], account))
+    } else {
+        group.len() <= 4 && kto_matches_account(
+            &first, &second, &group.get_str(2), &group.get_str(3), account,
+        )
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // Typed business operation results
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -965,8 +1017,12 @@ impl Dialog<Open> {
         // Check errors
         response.check_errors()?;
 
-        // Parse HISAL
-        if let Some(hisal) = response.find_segment("HISAL") {
+        // A balance must be unambiguously tied to the account that was requested.
+        let mut balances = response.segments.iter().filter(|seg| seg.segment_type() == "HISAL");
+        if let Some(hisal) = balances.next() {
+            if balances.next().is_some() || !hisal_matches_account(hisal, account) {
+                return Err(FinTSError::Parse("HISAL account does not match request".into()));
+            }
             return parse_hisal(hisal)
                 .map(BalanceResult::Success)
                 .ok_or_else(|| FinTSError::Parse("Malformed HISAL balance data".into()));
@@ -1470,6 +1526,39 @@ mod envelope_tests {
             response.check_errors(),
             Err(FinTSError::AccountLocked)
         ));
+    }
+
+    #[test]
+    fn missing_authentication_takes_precedence_over_generic_abort() {
+        let response = Response {
+            segments: Vec::new(),
+            global_codes: vec![ResponseCode::new("9800", "Aborted")],
+            segment_codes: vec![ResponseCode::new("9040", "Authentication missing")],
+        };
+        assert!(matches!(response.check_errors(), Err(FinTSError::Auth(message)) if message == "Authentication missing"));
+    }
+
+    #[test]
+    fn hisal_account_binding_accepts_only_matching_kto_or_kti() {
+        let account = Account::new("DE11123456780000000001", "GENODE23X42").unwrap();
+        for (group, matches) in [
+            ("1::280:12345678", true),
+            ("0000000001::280:12345678", true),
+            ("2::280:12345678", false),
+            ("1::280:87654321", false),
+            ("1:1:280:12345678", false),
+            ("1::999:12345678", false),
+            ("1", false),
+            ("DE11123456780000000001:GENODE23X42", true),
+            ("DE11123456780000000001:GENODE23X42:1::280:12345678", true),
+            ("DE11123456780000000001:GENODE23X42:2::280:12345678", false),
+            ("DE11123456780000000001:OTHERBIC", false),
+            ("DE11123456780000000002:GENODE23X42", false),
+        ] {
+            let wire = format!("HISAL:1:7+{group}+name+EUR+C:1:EUR:20260315'");
+            let seg = parser::parse_message(wire.as_bytes()).unwrap().remove(0);
+            assert_eq!(hisal_matches_account(&seg, &account), matches, "{group}");
+        }
     }
 }
 #[cfg(test)]

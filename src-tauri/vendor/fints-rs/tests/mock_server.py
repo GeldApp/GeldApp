@@ -54,6 +54,9 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                 if pinmatch.group(2):
                     tan = pinmatch.group(2).decode("us-ascii")
 
+            if scenario == "authentication_missing":
+                return b"HIRMG::2+9040::Authentication missing'"
+
             if pin not in ("1234", "3938"):
                 return b"HIRMG::2+9910::Pin ung\xc3\xbcltig'"
 
@@ -91,6 +94,10 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                     )
                     if scenario == "malformed_upd":
                         segments.append(b"HIUPD:60:6:4+broken'")
+                    if scenario == "missing_account_number":
+                        segments.append(
+                            b"HIUPD:60:6:4+::280:12345678+DE111234567800000003+test1++EUR+Fullname++Girokonto'"
+                        )
 
                 if pin == "3938":
                     responses.append(
@@ -126,10 +133,13 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                     ).encode("us-ascii")
                 )
                 booked = "-12,00" if scenario == "negative_booked" else "1523,42"
+                if scenario == "excess_precision":
+                    booked = "1,00000000000000000000000000001"
                 pending = "+D:-1,00:EUR:20250115" if scenario == "negative_pending" else ""
+                account_number = "2" if scenario == "wrong_balance_account" else "1"
                 result.append(
-                    "HISAL::7:{segno}+1::280:12345678+Girokonto+EUR+C:{booked}:EUR:20250115{pending}'".format(
-                        segno=segno, booked=booked, pending=pending
+                    "HISAL::7:{segno}+{account_number}::280:12345678+Girokonto+EUR+C:{booked}:EUR:20250115{pending}'".format(
+                        segno=segno, account_number=account_number, booked=booked, pending=pending
                     ).encode("us-ascii")
                 )
 

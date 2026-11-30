@@ -144,7 +144,7 @@ async fn test_init_no_tan_then_business_ops() {
     let (mut open, _resp) = dialog.init_no_tan().await.expect("init_no_tan failed");
 
     // Create a validated Account (BIC required!)
-    let account = Account::new("DE111234567800000001", "GENODE23X42").unwrap();
+    let account = Account::new("DE11123456780000000001", "GENODE23X42").unwrap();
 
     // Dialog<Open> → balance(&account) → typed BalanceResult
     let result = open.balance(&account).await.expect("balance() failed");
@@ -312,8 +312,22 @@ async fn signed_hisal_amounts_fail_balance_request() {
         let (params, sys_id) = synced.end().await.expect("end");
         let (mut open, _) = mock_dialog(port).with_system_id(&sys_id)
             .with_params(&params).init_no_tan().await.expect("init");
-        let account = Account::new("DE111234567800000001", "GENODE23X42").unwrap();
+        let account = Account::new("DE11123456780000000001", "GENODE23X42").unwrap();
         assert!(matches!(open.balance(&account).await, Err(fints::error::FinTSError::Parse(_))));
+    }
+}
+
+#[tokio::test]
+async fn balance_rejects_a_different_or_unverifiable_account() {
+    let (child, port) = spawn_mock_server_scenario("").expect("mock server");
+    let _guard = MockServerGuard(child);
+    let (synced, _) = mock_dialog(port).sync().await.expect("sync");
+    let (params, sys_id) = synced.end().await.expect("end");
+    let (mut open, _) = mock_dialog(port).with_system_id(&sys_id)
+        .with_params(&params).init_no_tan().await.expect("init");
+    for iban in ["DE11123456780000000002", "DE111234567800000001", "GB29NWBK60161331926819"] {
+        let account = Account::new(iban, "GENODE23X42").unwrap();
+        assert!(matches!(open.balance(&account).await, Err(fints::error::FinTSError::Parse(_))), "{iban}");
     }
 }
 
@@ -405,7 +419,7 @@ async fn test_rust_server_balance() {
     let dialog = mock_dialog(port).with_system_id(&sys_id).with_params(&params);
     let (mut open, _) = dialog.init_no_tan().await.expect("init failed");
 
-    let account = Account::new("DE111234567800000001", "GENODE23X42").unwrap();
+    let account = Account::new("DE11123456780000000001", "GENODE23X42").unwrap();
     let result = open.balance(&account).await.expect("balance failed");
 
     match result {

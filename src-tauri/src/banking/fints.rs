@@ -293,6 +293,7 @@ impl BankConnector for FinTsConnector {
                 if !finished {
                     return Err(ConnectorError::OtherFailure);
                 }
+                validate_mt940_account(&booked, &account)?;
                 booked_transactions_in_range(account_id, &booked, range)
             }
             .await;
@@ -344,6 +345,46 @@ fn append_booked_page(aggregate: &mut Vec<u8>, page: &[u8]) -> Result<(), Connec
         .ok_or(ConnectorError::OtherFailure)?;
     aggregate.reserve(new_len - aggregate.len());
     aggregate.extend_from_slice(page);
+    Ok(())
+}
+// Tag 25 may contain the IBAN, or the German bank code and account number.
+// The latter is verifiable only for a German IBAN with an unambiguous BBAN.
+fn validate_mt940_account(data: &[u8], account: &Account) -> Result<(), ConnectorError> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let (text, _, errors) = encoding_rs::WINDOWS_1252.decode(data);
+    if errors {
+        return Err(ConnectorError::OtherFailure);
+    }
+    let iban = account.iban();
+    let mut references = 0;
+    let mut statements = 0;
+    for line in text.lines() {
+        if line.starts_with(":20:") {
+            statements += 1;
+        }
+        if let Some(value) = line.strip_prefix(":25:") {
+            references += 1;
+            let matches_iban = value == iban;
+            let matches_bban = iban.len() == 22
+                && iban.starts_with("DE")
+                && iban.as_bytes()[2..].iter().all(u8::is_ascii_digit)
+                && value.split_once('/').is_some_and(|(bank, number)| {
+                    bank == &iban[4..12]
+                        && !number.is_empty()
+                        && number.len() <= 10
+                        && number.bytes().all(|byte| byte.is_ascii_digit())
+                        && number.trim_start_matches('0') == iban[12..].trim_start_matches('0')
+                });
+            if !matches_iban && !matches_bban {
+                return Err(ConnectorError::OtherFailure);
+            }
+        }
+    }
+    if references == 0 || references != statements {
+        return Err(ConnectorError::OtherFailure);
+    }
     Ok(())
 }
 
@@ -699,6 +740,10 @@ mod fints_rs_adapter_tests {
     }
 
     fn connector_with_mock(pin: &str) -> (FinTsConnector, MockServer) {
+        connector_with_scenario(pin, "")
+    }
+
+    fn connector_with_scenario(pin: &str, scenario: &str) -> (FinTsConnector, MockServer) {
         use std::io::BufRead;
         use std::process::{Command, Stdio};
 
@@ -707,6 +752,7 @@ mod fints_rs_adapter_tests {
         let mut child = Command::new("python3")
             .arg(script)
             .arg("0")
+            .arg(scenario)
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -735,13 +781,50 @@ mod fints_rs_adapter_tests {
     }
 
     #[tokio::test]
+    async fn bank_authentication_missing_is_an_authentication_failure() {
+        let (connector, _server) = connector_with_scenario("1234", "authentication_missing");
+        assert_eq!(
+            connector.discover_accounts().await,
+            Err(ConnectorError::AuthenticationFailure)
+        );
+    }
+
+    #[tokio::test]
+    async fn connector_rejects_unverifiable_balance_and_excess_precision() {
+        for scenario in ["", "wrong_balance_account", "excess_precision"] {
+            let (connector, _server) = connector_with_scenario("1234", scenario);
+            let id = test_account_id();
+            connector.accounts.lock().unwrap().insert(
+                id.clone(),
+                CachedAccount {
+                    account: Account::new("DE11123456780000000001", "GENODE23X42").unwrap(),
+                },
+            );
+            let result = connector.booked_balance(&id).await;
+            if scenario.is_empty() {
+                assert_eq!(result.unwrap().minor_units, 152342);
+            } else {
+                assert!(result.is_err(), "{scenario}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn connector_rejects_malformed_discovery() {
+        for scenario in ["malformed_upd", "missing_account_number"] {
+            let (connector, _server) = connector_with_scenario("1234", scenario);
+            assert!(connector.discover_accounts().await.is_err(), "{scenario}");
+        }
+    }
+
+    #[tokio::test]
     async fn connector_filters_bank_history_by_inclusive_booking_date() {
         let (connector, _server) = connector_with_mock("1234");
         let id = test_account_id();
         connector.accounts.lock().unwrap().insert(
             id.clone(),
             CachedAccount {
-                account: Account::new("DE111234567800000001", "GENODE23X42").unwrap(),
+                account: Account::new("DE11123456780000000001", "GENODE23X42").unwrap(),
             },
         );
         let date = NaiveDate::from_ymd_opt(2015, 3, 1).unwrap();
@@ -751,6 +834,62 @@ mod fints_rs_adapter_tests {
             .unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| row.booked_on == date));
+    }
+
+    #[tokio::test]
+    async fn connector_rejects_history_for_another_account() {
+        let (connector, _server) = connector_with_mock("1234");
+        let id = test_account_id();
+        connector.accounts.lock().unwrap().insert(
+            id.clone(),
+            CachedAccount {
+                account: Account::new("DE11123456780000000002", "GENODE23X42").unwrap(),
+            },
+        );
+        let date = NaiveDate::from_ymd_opt(2015, 3, 1).unwrap();
+        assert_eq!(
+            connector
+                .transaction_history(&id, DateRange::new(date, date))
+                .await,
+            Err(ConnectorError::OtherFailure)
+        );
+    }
+
+    #[test]
+    fn statement_account_identity_must_match_every_statement() {
+        let account = Account::new("DE11123456780000000001", "GENODE23X42").unwrap();
+        for value in [
+            "DE11123456780000000001",
+            "12345678/1",
+            "12345678/0000000001",
+        ] {
+            let data = format!(":20:REF\r\n:25:{value}\r\n");
+            assert_eq!(validate_mt940_account(data.as_bytes(), &account), Ok(()));
+        }
+        for value in [
+            "12345678/2",
+            "87654321/1",
+            "1",
+            "DE11123456780000000002",
+            "",
+        ] {
+            let data = format!(":20:REF\r\n:25:{value}\r\n");
+            assert_eq!(
+                validate_mt940_account(data.as_bytes(), &account),
+                Err(ConnectorError::OtherFailure)
+            );
+        }
+        assert_eq!(
+            validate_mt940_account(
+                b":20:ONE\r\n:25:12345678/1\r\n:20:TWO\r\n:25:12345678/2\r\n",
+                &account
+            ),
+            Err(ConnectorError::OtherFailure)
+        );
+        assert_eq!(
+            validate_mt940_account(b":20:REF\r\n", &account),
+            Err(ConnectorError::OtherFailure)
+        );
     }
 
     fn test_account_id() -> AccountId {
