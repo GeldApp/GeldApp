@@ -49,6 +49,12 @@ export async function recoverPreviousVault(passphrase:string) { await invoke('re
 export async function lockVault() { if(isTauri()) await invoke('lock_vault'); }
 export async function setVaultBiometric(enabled:boolean) { await invoke('set_vault_biometric',{enabled}); }
 
+export async function readUtf8File(file:File) {
+  const bytes=await file.arrayBuffer();
+  try { return new TextDecoder('utf-8',{fatal:true}).decode(bytes); }
+  catch { throw new Error('File is not valid UTF-8.'); }
+}
+
 export function download(name:string, data:string, type='application/json') {
   const url=URL.createObjectURL(new Blob([data],{type}));
   const a=document.createElement('a'); a.href=url; a.download=name; a.click(); setTimeout(()=>URL.revokeObjectURL(url),1000);
@@ -82,7 +88,7 @@ export async function decryptRecoveryBackup(raw:string,password:string) {
     const key=await derive(password,salt,['decrypt']);
     const decrypted=await crypto.subtle.decrypt({name:'AES-GCM',iv},key,unbase64(data.ciphertext));
     if(decrypted.byteLength > MAX_LEDGER_BYTES) throw new Error();
-    return new TextDecoder().decode(decrypted);
+    return new TextDecoder('utf-8',{fatal:true}).decode(decrypted);
   } catch { throw new Error('Could not unlock backup. Check your passphrase and file.'); }
 }
 export async function decryptBackup(raw:string,password:string) {

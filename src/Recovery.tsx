@@ -1,12 +1,12 @@
 import { useState, type FormEvent } from 'react';
 import { MAX_BACKUP_BYTES, MAX_LEDGER_BYTES, utf8ByteLength, validateLedger, type Ledger } from './domain';
-import { decryptRecoveryBackup, download, encryptRecoveryBackup, saveLedger } from './storage';
+import { decryptRecoveryBackup, download, encryptRecoveryBackup, readUtf8File, saveLedger } from './storage';
 
 async function restoreCorrectedLedger(form:HTMLFormElement) {
  const file=new FormData(form).get('file');
  if(!(file instanceof File)||!file.size)throw new Error('Choose a corrected JSON file.');
  if(file.size>MAX_LEDGER_BYTES)throw new Error('Ledger exceeds 30 MB.');
- const text=await file.text();
+ const text=await readUtf8File(file);
  if(utf8ByteLength(text)>MAX_LEDGER_BYTES)throw new Error('Ledger exceeds 30 MB.');
  const ledger=validateLedger(JSON.parse(text));
  await saveLedger(ledger);
@@ -63,7 +63,7 @@ export function RecoveryExtractor() {
  const [error,setError]=useState('');const [message,setMessage]=useState('');const [busy,setBusy]=useState(false);
  async function extract(event:FormEvent<HTMLFormElement>) {
   event.preventDefault();setError('');setBusy(true);
-  try {const f=new FormData(event.currentTarget);const file=f.get('backup');if(!(file instanceof File)||!file.size)throw new Error('Choose an encrypted recovery copy.');if(file.size>MAX_BACKUP_BYTES)throw new Error('Encrypted backup exceeds 42 MB.');const data=await decryptRecoveryBackup(await file.text(),String(f.get('password')));download('GeldApp-recovery.json',data);setMessage('Unencrypted recovery JSON downloaded. Store and delete it securely.');}
+  try {const f=new FormData(event.currentTarget);const file=f.get('backup');if(!(file instanceof File)||!file.size)throw new Error('Choose an encrypted recovery copy.');if(file.size>MAX_BACKUP_BYTES)throw new Error('Encrypted backup exceeds 42 MB.');const data=await decryptRecoveryBackup(await readUtf8File(file),String(f.get('password')));download('GeldApp-recovery.json',data);setMessage('Unencrypted recovery JSON downloaded. Store and delete it securely.');}
   catch(e) {setError((e as Error).message);} finally {setBusy(false);}
  }
  return <details><summary>Extract an encrypted recovery copy</summary><p>This downloads unencrypted financial data. Store and delete the JSON securely.</p><form onSubmit={extract}><label className="field"><span>Encrypted recovery copy</span><input name="backup" type="file" accept=".geld,application/json" required/></label><label className="field"><span>Recovery copy passphrase</span><input name="password" type="password" required autoComplete="off"/></label><button className="button secondary full-width" disabled={busy}>Decrypt and download JSON</button></form>{error&&<p className="form-error" role="alert">{error}</p>}{message&&<p role="status">{message}</p>}</details>;

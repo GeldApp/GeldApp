@@ -18,9 +18,10 @@ const click = async (element:Element) => {await act(async()=>{(element as HTMLEl
 function button(text:string) { const result=[...host.querySelectorAll('button')].find(el=>el.textContent?.includes(text));if(!result)throw new Error(`Missing button: ${text}`);return result; }
 function change(element:HTMLInputElement|HTMLTextAreaElement,value:string) {const prototype=element instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(prototype,'value')!.set!.call(element,value);element.dispatchEvent(new Event('input',{bubbles:true}));}
 async function mount() { await act(async()=>{root.render(<App/>);await Promise.resolve();}); }
-async function submitRecovery(text:string,size?:number) {
+async function submitRecovery(text:string,size?:number,bytes?:Uint8Array) {
  const file=new File([text],'corrected.json',{type:'application/json'});
- Object.defineProperty(file,'text',{value:async()=>text});
+ const data=bytes??new TextEncoder().encode(text);
+ Object.defineProperty(file,'arrayBuffer',{value:async()=>data.slice().buffer});
  if(size!==undefined)Object.defineProperty(file,'size',{value:size});
  const get=vi.spyOn(FormData.prototype,'get').mockImplementation((name:string)=>name==='file'?file:null);
  const form=host.querySelector<HTMLInputElement>('input[name="file"]')!.form!;
@@ -95,11 +96,34 @@ describe('ledger changes in the workspace',()=>{
   expect(host.querySelector('[role="alert"]')?.textContent).toContain('Could not restore the corrected ledger');
   expect(host.textContent).toContain('Your browser data needs recovery.');expect(localStorage.getItem('geldapp.ledger.v1')).toBe(raw);expect(setItem).not.toHaveBeenCalled();
  });
+ it.each([false,true])('rejects invalid UTF-8 in corrected JSON without saving (native: %s)',async(isNative)=>{
+  const legacy=demoLedger();legacy.transactions[0].note='x'.repeat(MAX_TEXT_BYTES+1);
+  const raw=JSON.stringify(legacy);native.enabled=isNative;native.raw=raw;if(!isNative)localStorage.setItem('geldapp.ledger.v1',raw);
+  const setItem=vi.spyOn(Storage.prototype,'setItem');await mount();
+  const candidate=demoLedger();candidate.transactions[0].note='INVALID_BYTE';const text=JSON.stringify(candidate);
+  const bytes=new TextEncoder().encode(text.replace('INVALID_BYTE','?'));bytes[bytes.indexOf(63)]=0xff;
+  await submitRecovery(text,undefined,bytes);
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('valid UTF-8');
+  expect(host.textContent).toContain(isNative?'Your vault needs recovery.':'Your browser data needs recovery.');
+  expect(native.calls).not.toContain('save_ledger');expect(setItem).not.toHaveBeenCalled();
+  if(isNative)expect(native.raw).toBe(raw);else expect(localStorage.getItem('geldapp.ledger.v1')).toBe(raw);
+ });
+ it('rejects invalid UTF-8 CSV without changing the ledger',async()=>{
+  const raw=JSON.stringify(demoLedger());localStorage.setItem('geldapp.ledger.v1',raw);await mount();
+  const setItem=vi.spyOn(Storage.prototype,'setItem');await click(button('Settings'));await click(button('Import transactions'));
+  const bytes=new TextEncoder().encode('date,merchant,amount,category,note\n2026-11-15,Caf?,-4.50,Food & drink,Latte');bytes[bytes.indexOf(63)]=0xff;
+  const file=new File([bytes],'transactions.csv',{type:'text/csv'});
+  Object.defineProperty(file,'arrayBuffer',{value:async()=>bytes.slice().buffer});
+  const input=host.querySelector<HTMLInputElement>('input[type="file"]')!;Object.defineProperty(input,'files',{value:[file]});
+  await act(async()=>{input.form!.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));});
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('valid UTF-8');
+  expect(localStorage.getItem('geldapp.ledger.v1')).toBe(raw);expect(setItem).not.toHaveBeenCalled();
+ });
  it('preserves browser data on save failure and permits editing after a successful restore',async()=>{
   const legacy=demoLedger();legacy.transactions[0].note='x'.repeat(MAX_TEXT_BYTES+1);
   const raw=JSON.stringify(legacy);localStorage.setItem('geldapp.ledger.v1',raw);await mount();
   expect(host.querySelector<HTMLInputElement>('input[type="checkbox"]')?.required).toBe(true);
-  const corrected=demoLedger();const setItem=vi.spyOn(Storage.prototype,'setItem').mockImplementation(()=>{throw new Error('Storage full');});
+  const corrected=demoLedger();corrected.transactions[0].note='Café ☕';const setItem=vi.spyOn(Storage.prototype,'setItem').mockImplementation(()=>{throw new Error('Storage full');});
   await submitRecovery(JSON.stringify(corrected));
   expect(host.querySelector('[role="alert"]')?.textContent).toContain('Storage full');
   expect(host.textContent).toContain('Your browser data needs recovery.');expect(localStorage.getItem('geldapp.ledger.v1')).toBe(raw);
