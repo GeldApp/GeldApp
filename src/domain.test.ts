@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseMoney, validIban, parseCsv, exportCsv, importTransactions, validateLedger } from './domain';
+import { MAX_BACKUP_BYTES, MAX_CSV_BYTES, MAX_TRANSACTIONS, parseMoney, validIban, parseCsv, exportCsv, importTransactions, validateLedger } from './domain';
 import type { Transaction } from './domain';
 import { demoLedger } from './demo';
 import { encryptBackup, decryptBackup } from './storage';
@@ -22,6 +22,27 @@ describe('CSV import',()=>{
   expect(imported).toMatchObject({merchant:"'  =1+1",category:'Other',note:"'\u0000@SUM(\"A\",1)",amount:-1234});
  });
  it('deduplicates imports and updates only matching account balance',()=>{const ledger=demoLedger();const tx=parseCsv('date,merchant,amount\n2026-11-15,New merchant,-12.34','n26');const first=importTransactions(ledger,[...tx,...tx]);expect(first.added).toBe(1);expect(first.ledger.accounts[0].balance).toBe(ledger.accounts[0].balance-1234);expect(first.ledger.accounts[1]).toEqual(ledger.accounts[1]);expect(importTransactions(first.ledger,tx).added).toBe(0);});
+ it('rejects CSV size, row, duplicate-header and inconsistent-width violations',()=>{
+  expect(()=>parseCsv('x'.repeat(MAX_CSV_BYTES+1),'n26')).toThrow('15 MB');
+  const rows=['date,merchant,amount',...Array.from({length:MAX_TRANSACTIONS+1},(_,i)=>`2026-11-15,shop${i},1`)].join('\n');
+  expect(()=>parseCsv(rows,'n26')).toThrow('10,000');
+  expect(()=>parseCsv('date,merchant,amount,amount\n2026-11-15,Shop,1,2','n26')).toThrow('duplicate');
+  expect(()=>parseCsv('date,merchant,amount\n2026-11-15,Shop,1,extra','n26')).toThrow('column count');
+  expect(()=>parseCsv('date,merchant,amount,category,note,extra\n2026-11-15,Shop,1,Other,,x','n26')).toThrow('five columns');
+ });
+ it('rejects oversized encrypted backup input before decoding',async()=>{
+  await expect(decryptBackup(' '.repeat(MAX_BACKUP_BYTES+1),'unused')).rejects.toThrow('42 MB');
+ });
+ it('rejects oversized ledger schemas and import overflow before returning changes',()=>{
+  const oversized=demoLedger();
+  oversized.transactions=Array.from({length:MAX_TRANSACTIONS+1},(_,i)=>({...demoLedger().transactions[0],id:`tx-${i}`}));
+  expect(()=>validateLedger(oversized)).toThrow('collection limits');
+  const ledger=demoLedger();
+  ledger.transactions=Array.from({length:MAX_TRANSACTIONS},(_,i)=>({...ledger.transactions[0],id:`existing-${i}`}));
+  expect(()=>importTransactions(ledger,parseCsv('date,merchant,amount\n2026-11-15,new,1','n26'))).toThrow('transaction limit');
+  const longText=demoLedger();longText.transactions[0].note='é'.repeat(2_049);
+  expect(()=>validateLedger(longText)).toThrow();
+ });
  it('rejects invalid calendar dates and malformed CSV',()=>{expect(()=>parseCsv('date,merchant,amount\n2026-02-30,Test,1','n26')).toThrow();expect(()=>parseCsv('date,merchant,amount\n2026-01-01,"bad,1','n26')).toThrow();});
  it('rejects orphan transaction data and fractional minor units',()=>{const data=demoLedger();data.transactions[0].accountId='missing';expect(()=>validateLedger(data)).toThrow();const other=demoLedger();other.accounts[0].balance=.5;expect(()=>validateLedger(other)).toThrow();});
 });

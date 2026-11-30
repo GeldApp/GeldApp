@@ -1,5 +1,5 @@
 import { isTauri, invoke } from '@tauri-apps/api/core';
-import { validateLedger, type Ledger } from './domain';
+import { MAX_BACKUP_BYTES, MAX_LEDGER_BYTES, utf8ByteLength, validateLedger, type Ledger } from './domain';
 
 const key='geldapp.ledger.v1';
 export type BiometricSigningEntitlements={application_identifier:boolean;keychain_access_groups:boolean;application_groups:boolean};
@@ -11,15 +11,20 @@ export async function getVaultStatus():Promise<VaultStatus> {
 }
 export async function loadLedger():Promise<Ledger|null> {
   const raw = isTauri() ? await invoke<string|null>('load_ledger') : localStorage.getItem(key);
-  return raw ? validateLedger(JSON.parse(raw)) : null;
+  if(!raw) return null;
+  if(utf8ByteLength(raw) > MAX_LEDGER_BYTES) throw new Error('Stored ledger exceeds 30 MB.');
+  return validateLedger(JSON.parse(raw));
 }
 export async function saveLedger(ledger:Ledger) {
-  const data=JSON.stringify(ledger);
+  const data=JSON.stringify(validateLedger(ledger));
+  if(utf8ByteLength(data) > MAX_LEDGER_BYTES) throw new Error('Ledger exceeds 30 MB.');
   if(isTauri()) await invoke('save_ledger',{data}); else localStorage.setItem(key,data);
 }
 export async function setupVault(passphrase:string,ledger:Ledger) {
-  if(!isTauri()) { localStorage.setItem(key,JSON.stringify(ledger)); return; }
-  await invoke('setup_vault',{passphrase,data:JSON.stringify(ledger)});
+  const data=JSON.stringify(validateLedger(ledger));
+  if(utf8ByteLength(data) > MAX_LEDGER_BYTES) throw new Error('Ledger exceeds 30 MB.');
+  if(!isTauri()) { localStorage.setItem(key,data); return; }
+  await invoke('setup_vault',{passphrase,data});
 }
 export async function migrateLegacyVault(passphrase:string,source:string) {
   await invoke('migrate_legacy_vault',{passphrase,source});
@@ -43,13 +48,16 @@ async function derive(password:string,salt:Uint8Array, usages:KeyUsage[]) {
   return crypto.subtle.deriveKey({name:'PBKDF2',salt:saltBuffer,iterations:600000,hash:'SHA-256'},material,{name:'AES-GCM',length:256},false,usages);
 }
 export async function encryptBackup(ledger:Ledger,password:string) {
+  const data=JSON.stringify(validateLedger(ledger));
+  if(utf8ByteLength(data) > MAX_LEDGER_BYTES) throw new Error('Ledger exceeds 30 MB.');
   if(password.length<12) throw new Error('Use a passphrase with at least 12 characters.');
   const salt=crypto.getRandomValues(new Uint8Array(16)); const iv=crypto.getRandomValues(new Uint8Array(12));
   const key=await derive(password,salt,['encrypt']);
-  const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv},key,new TextEncoder().encode(JSON.stringify(ledger)));
+  const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv},key,new TextEncoder().encode(data));
   return JSON.stringify({format:'geldapp-encrypted',version:1,kdf:'PBKDF2-SHA256',iterations:600000,salt:base64(salt),iv:base64(iv),ciphertext:base64(new Uint8Array(ciphertext))});
 }
 export async function decryptBackup(raw:string,password:string) {
+  if(utf8ByteLength(raw, MAX_BACKUP_BYTES) > MAX_BACKUP_BYTES) throw new Error('Encrypted backup exceeds 42 MB.');
   const data=JSON.parse(raw);
   if(data.format!=='geldapp-encrypted'||data.version!==1||data.kdf!=='PBKDF2-SHA256'||data.iterations!==600000) throw new Error('Unsupported encrypted backup.');
   try {
@@ -57,6 +65,7 @@ export async function decryptBackup(raw:string,password:string) {
     if(salt.length!==16||iv.length!==12) throw new Error();
     const key=await derive(password,salt,['decrypt']);
     const decrypted=await crypto.subtle.decrypt({name:'AES-GCM',iv},key,unbase64(data.ciphertext));
+    if(decrypted.byteLength > MAX_LEDGER_BYTES) throw new Error();
     return validateLedger(JSON.parse(new TextDecoder().decode(decrypted)));
   } catch { throw new Error('Could not unlock backup. Check your passphrase and file.'); }
 }

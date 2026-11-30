@@ -10,13 +10,19 @@ use std::{
     collections::HashSet,
     fs,
     fs::File,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::Mutex,
 };
 use zeroize::{Zeroize, Zeroizing};
 
 const MAX_LEDGER: usize = 30_000_000;
+const MAX_ACCOUNTS: usize = 100;
+const MAX_TRANSACTIONS: usize = 10_000;
+const MAX_BUDGETS: usize = 1_000;
+const MAX_DRAFTS: usize = 1_000;
+const MAX_TEXT: usize = 4_096;
+const MAX_ID: usize = 128;
 const KDF_MEMORY_KIB: u32 = 65_536;
 const KDF_ITERATIONS: u32 = 3;
 const VAULT_FORMAT: &str = "geldapp-vault";
@@ -147,9 +153,24 @@ impl VaultSession {
         if !allowed.contains(&source) {
             return Err("Choose a listed legacy ledger file.".into());
         }
-        let data = Zeroizing::new(fs::read_to_string(directory.join(source)).map_err(|_| {
+        let path = directory.join(source);
+        let file = File::open(path).map_err(|_| {
             "Could not read the selected legacy ledger. It was left unchanged.".to_string()
-        })?);
+        })?;
+        if file
+            .metadata()
+            .map_err(|_| "Could not inspect the selected legacy ledger".to_string())?
+            .len()
+            > MAX_LEDGER as u64
+        {
+            return Err("Ledger exceeds 30 MB; the legacy file was left unchanged.".into());
+        }
+        let mut data = Zeroizing::new(String::new());
+        file.take((MAX_LEDGER + 1) as u64)
+            .read_to_string(&mut data)
+            .map_err(|_| {
+                "Could not read the selected legacy ledger. It was left unchanged.".to_string()
+            })?;
         validate_data(&data)?;
         self.setup(directory, passphrase, &data)
     }
@@ -395,9 +416,21 @@ fn validate_data(data: &str) -> Result<(), String> {
     if ledger.version != 1 {
         return Err("Unsupported ledger version".into());
     }
+    if ledger.accounts.len() > MAX_ACCOUNTS
+        || ledger.transactions.len() > MAX_TRANSACTIONS
+        || ledger.budgets.len() > MAX_BUDGETS
+        || ledger.drafts.len() > MAX_DRAFTS
+    {
+        return Err("Ledger exceeds supported collection limits".into());
+    }
     let mut account_ids = HashSet::new();
     for account in &ledger.accounts {
         if !account_ids.insert(&account.id)
+            || account.id.len() > MAX_ID
+            || account.name.len() > MAX_TEXT
+            || account.bank.len() > MAX_TEXT
+            || account.iban.len() > 64
+            || account.color.len() > 64
             || !["Current account", "Savings", "Cash"].contains(&account.kind.as_str())
             || !safe_integer(account.balance)
         {
@@ -407,6 +440,10 @@ fn validate_data(data: &str) -> Result<(), String> {
     let mut transaction_ids = HashSet::new();
     for transaction in &ledger.transactions {
         if !transaction_ids.insert(&transaction.id)
+            || transaction.id.len() > MAX_ID
+            || transaction.account_id.len() > MAX_ID
+            || transaction.merchant.len() > MAX_TEXT
+            || transaction.note.len() > MAX_TEXT
             || !account_ids.contains(&transaction.account_id)
             || !valid_category(&transaction.category)
             || !valid_date(&transaction.date)
@@ -416,12 +453,21 @@ fn validate_data(data: &str) -> Result<(), String> {
         }
     }
     for budget in &ledger.budgets {
-        if !valid_category(&budget.category) || !safe_integer(budget.limit) || budget.limit <= 0 {
+        if budget.id.len() > MAX_ID
+            || !valid_category(&budget.category)
+            || !safe_integer(budget.limit)
+            || budget.limit <= 0
+        {
             return Err("Invalid budget data".into());
         }
     }
     for draft in &ledger.drafts {
-        if !account_ids.contains(&draft.account_id)
+        if draft.id.len() > MAX_ID
+            || draft.account_id.len() > MAX_ID
+            || draft.recipient.len() > MAX_TEXT
+            || draft.iban.len() > 64
+            || draft.reference.len() > MAX_TEXT
+            || !account_ids.contains(&draft.account_id)
             || !safe_integer(draft.amount)
             || draft.amount <= 0
         {
@@ -1012,6 +1058,39 @@ mod tests {
             .is_err());
         assert!(!vault_exists(directory.path()));
         assert_eq!(legacy_files(directory.path()).len(), 2);
+    }
+    #[test]
+    fn migration_rejects_oversized_and_over_limit_json_without_changing_sources() {
+        let over_collection = format!(
+            r#"{{"version":1,"accounts":[{}],"transactions":[],"budgets":[],"drafts":[]}}"#,
+            std::iter::repeat_n(
+                r#"{"id":"a","name":"a","bank":"","iban":"","balance":0,"color":"","kind":"Cash"}"#,
+                MAX_ACCOUNTS + 1,
+            )
+            .collect::<Vec<_>>()
+            .join(",")
+        );
+        let mut oversized = LEDGER.to_string();
+        oversized.push_str(&" ".repeat(MAX_LEDGER + 1));
+        for rejected in [over_collection, oversized] {
+            let directory = tempfile::tempdir().unwrap();
+            let sources = ["ledger.json", "ledger.previous.json", "ledger.next.json"];
+            for source in sources {
+                fs::write(directory.path().join(source), &rejected).unwrap();
+            }
+            let session = VaultSession::new();
+            assert!(session
+                .migrate(directory.path(), PASS, "ledger.json")
+                .is_err());
+            assert!(!vault_exists(directory.path()));
+            assert!(!directory.path().join("vault.next.enc").exists());
+            for source in sources {
+                assert_eq!(
+                    fs::read(directory.path().join(source)).unwrap(),
+                    rejected.as_bytes()
+                );
+            }
+        }
     }
 
     #[test]
