@@ -26,7 +26,7 @@ import re
 import random
 
 
-def make_server(host="127.0.0.1", port=0):
+def make_server(host="127.0.0.1", port=0, scenario=""):
     dialog_prefix = base64.b64encode(uuid.uuid4().bytes, altchars=b"_/").decode(
         "us-ascii"
     )
@@ -89,6 +89,8 @@ def make_server(host="127.0.0.1", port=0):
                         b"HIUPD:58:6:4+1::280:12345678+DE111234567800000001+test1++EUR+Fullname++Girokonto++HKSAL:1+HKKAZ:1+HKSPA:1'"
                         b"HIUPD:59:6:4+2::280:12345678+DE111234567800000002+test1++EUR+Fullname++Tagesgeld++HKSAL:1+HKKAZ:1+HKSPA:1'"
                     )
+                    if scenario == "malformed_upd":
+                        segments.append(b"HIUPD:60:6:4+broken'")
 
                 if pin == "3938":
                     responses.append(
@@ -123,9 +125,11 @@ def make_server(host="127.0.0.1", port=0):
                         segno=segno
                     ).encode("us-ascii")
                 )
+                booked = "-12,00" if scenario == "negative_booked" else "1523,42"
+                pending = "+D:-1,00:EUR:20250115" if scenario == "negative_pending" else ""
                 result.append(
-                    "HISAL::7:{segno}+1::280:12345678+Girokonto+EUR+C:1523,42:EUR:20250115'".format(
-                        segno=segno
+                    "HISAL::7:{segno}+1::280:12345678+Girokonto+EUR+C:{booked}:EUR:20250115{pending}'".format(
+                        segno=segno, booked=booked, pending=pending
                     ).encode("us-ascii")
                 )
 
@@ -194,14 +198,16 @@ def make_server(host="127.0.0.1", port=0):
                         ).encode("us-ascii")
                     )
 
-                tx = b"\r\n".join([b""] + transactions[startat] + [b""])
-                result.append(
-                    "HIKAZ::7:{segno}+@{len}@".format(segno=segno, len=len(tx)).encode(
-                        "us-ascii"
+                if not (scenario == "missing_first" or
+                        scenario == "missing_continuation" and startat > 0):
+                    tx = b"\r\n".join([b""] + transactions[startat] + [b""])
+                    result.append(
+                        "HIKAZ::7:{segno}+@{len}@".format(segno=segno, len=len(tx)).encode(
+                            "us-ascii"
+                        )
+                        + tx
+                        + b"'"
                     )
-                    + tx
-                    + b"'"
-                )
 
             # HKEND - Dialog end
             if b"HKEND:" in message:
@@ -277,7 +283,8 @@ def make_server(host="127.0.0.1", port=0):
 
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 0
-    server = make_server(port=port)
+    scenario = sys.argv[2] if len(sys.argv) > 2 else ""
+    server = make_server(port=port, scenario=scenario)
     actual_port = server.server_address[1]
 
     # Signal to parent process that we're ready

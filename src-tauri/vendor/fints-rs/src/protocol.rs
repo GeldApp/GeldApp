@@ -343,7 +343,12 @@ impl BankParams {
     }
 
     /// Ingest BPD/UPD/HITANS/HIPINS/HISYN from a response.
-    pub fn ingest_response(&mut self, response: &Response, system_id: &mut SystemId) {
+    pub fn ingest_response(&mut self, response: &Response, system_id: &mut SystemId) -> Result<()> {
+        let accounts = response.segments.iter()
+            .filter(|seg| seg.segment_type() == "HIUPD")
+            .map(|seg| parse_hiupd(seg).ok_or_else(|| FinTSError::Parse("Malformed HIUPD account data".into())))
+            .collect::<Result<Vec<_>>>()?;
+        let mut accounts = accounts.into_iter();
         let refresh_bpd = response
             .segments
             .iter()
@@ -378,9 +383,7 @@ impl BankParams {
                 "HIUPA" => self.upd_version = parse_hiupa_version(seg),
                 "HIUPD" => {
                     self.upd_segments.push(seg.clone());
-                    if let Some(acc) = parse_hiupd(seg) {
-                        self.accounts_from_upd.push(acc);
-                    }
+                    self.accounts_from_upd.push(accounts.next().expect("HIUPD validated"));
                 }
                 "HISYN" => {
                     let sid = parse_hisyn_system_id(seg);
@@ -400,6 +403,7 @@ impl BankParams {
         if !allowed.is_empty() {
             self.allowed_security_functions = allowed;
         }
+        Ok(())
     }
 
     /// Does the given operation require TAN (per HIPINS)? Default: true (safe).
@@ -681,7 +685,7 @@ impl Dialog<New> {
 
         let response = self.send_segments(&segments).await?;
         self.extract_dialog_id(&response);
-        self.params.ingest_response(&response, &mut self.system_id);
+        self.params.ingest_response(&response, &mut self.system_id)?;
 
         // Check for fatal errors (sync dialog should not require TAN)
         if !response.needs_tan() {
@@ -719,7 +723,7 @@ impl Dialog<New> {
 
         let response = self.send_segments(&segments).await?;
         self.extract_dialog_id(&response);
-        self.params.ingest_response(&response, &mut self.system_id);
+        self.params.ingest_response(&response, &mut self.system_id)?;
 
         if response.all_codes().any(|code| matches!(code.kind, ResponseCodeKind::AllowedSecurityFunctions(_)))
             && !response.allowed_security_functions().contains(&self.params.selected_security_function)
@@ -774,7 +778,7 @@ impl Dialog<New> {
 
         let response = self.send_segments(&segments).await?;
         self.extract_dialog_id(&response);
-        self.params.ingest_response(&response, &mut self.system_id);
+        self.params.ingest_response(&response, &mut self.system_id)?;
         if response.all_codes().any(|code| matches!(code.kind, ResponseCodeKind::AllowedSecurityFunctions(_)))
             && !response.allowed_security_functions().contains(&self.params.selected_security_function)
         {
@@ -963,9 +967,9 @@ impl Dialog<Open> {
 
         // Parse HISAL
         if let Some(hisal) = response.find_segment("HISAL") {
-            if let Some(balance) = parse_hisal(hisal) {
-                return Ok(BalanceResult::Success(balance));
-            }
+            return parse_hisal(hisal)
+                .map(BalanceResult::Success)
+                .ok_or_else(|| FinTSError::Parse("Malformed HISAL balance data".into()));
         }
 
         Ok(BalanceResult::Empty)
@@ -1130,7 +1134,7 @@ impl Dialog<TanPending> {
         response.check_errors()?;
 
         // 0020: confirmed → Open
-        self.params.ingest_response(&response, &mut self.system_id);
+        self.params.ingest_response(&response, &mut self.system_id)?;
         Ok(PollResult::Confirmed(self.transition(), response))
     }
 
@@ -1146,7 +1150,7 @@ impl Dialog<TanPending> {
 
         let response = self.send_segments_with_tan(&segments, tan).await?;
         response.check_errors()?;
-        self.params.ingest_response(&response, &mut self.system_id);
+        self.params.ingest_response(&response, &mut self.system_id)?;
         Ok((self.transition(), response))
     }
 
@@ -1311,7 +1315,7 @@ mod parameter_refresh_tests {
         });
         let response = response_from_segments(b"HIBPA:1:3+9'HISALS:1:6'");
 
-        params.ingest_response(&response, &mut SystemId::unassigned());
+        params.ingest_response(&response, &mut SystemId::unassigned()).unwrap();
 
         assert_eq!(params.explicitly_supported_version("HISALS", 7), Some(6));
         assert!(params.tan_methods.is_empty());
@@ -1337,7 +1341,7 @@ mod parameter_refresh_tests {
             )],
         };
 
-        params.ingest_response(&response, &mut SystemId::unassigned());
+        params.ingest_response(&response, &mut SystemId::unassigned()).unwrap();
 
         assert_eq!(
             params.selected_security_function,
@@ -1367,7 +1371,7 @@ mod parameter_refresh_tests {
             b"HIUPA:1:4:4+user+7+0'HIUPD:2:6+2::280:12345678+DE111234567800000002+user++EUR+Owner++New account'",
         );
 
-        params.ingest_response(&response, &mut SystemId::unassigned());
+        params.ingest_response(&response, &mut SystemId::unassigned()).unwrap();
 
         assert_eq!(params.upd_version, 7);
         assert_eq!(params.accounts_from_upd.len(), 1);

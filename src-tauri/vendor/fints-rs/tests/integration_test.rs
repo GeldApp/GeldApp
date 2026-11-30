@@ -16,6 +16,10 @@ use fints::{Blz, UserId, Pin, ProductId, SegmentType};
 
 /// Helper: spawn the Python mock server and return (child process, port).
 fn spawn_mock_server() -> Option<(Child, u16)> {
+    spawn_mock_server_scenario("")
+}
+
+fn spawn_mock_server_scenario(scenario: &str) -> Option<(Child, u16)> {
     let mock_script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
         .join("mock_server.py");
@@ -28,6 +32,7 @@ fn spawn_mock_server() -> Option<(Child, u16)> {
     let mut child = Command::new("python3")
         .arg(&mock_script)
         .arg("0")
+        .arg(scenario)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -263,6 +268,53 @@ async fn test_sepa_accounts_from_upd() {
     );
 
     synced.end().await.ok();
+}
+
+#[tokio::test]
+async fn malformed_upd_fails_account_discovery() {
+    let (child, port) = spawn_mock_server_scenario("malformed_upd").expect("mock server");
+    let _guard = MockServerGuard(child);
+    assert!(matches!(mock_dialog(port).sync().await, Err(fints::error::FinTSError::Parse(_))));
+}
+
+#[tokio::test]
+async fn missing_hikaz_fails_first_and_continuation_pages() {
+    for scenario in ["missing_first", "missing_continuation"] {
+        let (child, port) = spawn_mock_server_scenario(scenario).expect("mock server");
+        let _guard = MockServerGuard(child);
+        let (synced, _) = mock_dialog(port).sync().await.expect("sync");
+        let (params, sys_id) = synced.end().await.expect("end");
+        let (mut open, _) = mock_dialog(port).with_system_id(&sys_id)
+            .with_params(&params).init_no_tan().await.expect("init");
+        let account = Account::new("DE111234567800000001", "GENODE23X42").unwrap();
+        let start = chrono::NaiveDate::from_ymd_opt(2015, 1, 1).unwrap();
+        let end = chrono::NaiveDate::from_ymd_opt(2015, 12, 31).unwrap();
+        let first = open.transactions(&account, start, end, None).await;
+        if scenario == "missing_first" {
+            assert!(matches!(first, Err(fints::error::FinTSError::Parse(_))));
+        } else {
+            let point = match first.expect("first page") {
+                TransactionResult::Success(page) => page.touchdown.expect("continuation"),
+                TransactionResult::NeedTan(_) => panic!("unexpected TAN"),
+            };
+            assert!(matches!(open.transactions(&account, start, end, Some(&point)).await,
+                Err(fints::error::FinTSError::Parse(_))));
+        }
+    }
+}
+
+#[tokio::test]
+async fn signed_hisal_amounts_fail_balance_request() {
+    for scenario in ["negative_booked", "negative_pending"] {
+        let (child, port) = spawn_mock_server_scenario(scenario).expect("mock server");
+        let _guard = MockServerGuard(child);
+        let (synced, _) = mock_dialog(port).sync().await.expect("sync");
+        let (params, sys_id) = synced.end().await.expect("end");
+        let (mut open, _) = mock_dialog(port).with_system_id(&sys_id)
+            .with_params(&params).init_no_tan().await.expect("init");
+        let account = Account::new("DE111234567800000001", "GENODE23X42").unwrap();
+        assert!(matches!(open.balance(&account).await, Err(fints::error::FinTSError::Parse(_))));
+    }
 }
 
 #[tokio::test]

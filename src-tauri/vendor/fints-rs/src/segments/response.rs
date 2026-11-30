@@ -262,6 +262,22 @@ pub(crate) fn parse_hiupd(seg: &RawSegment) -> Option<SepaAccount> {
     })
 }
 
+fn parse_unsigned_amount(value: &str) -> Option<Decimal> {
+    let mut separator_seen = false;
+    let mut digit_seen = false;
+    for byte in value.bytes() {
+        match byte {
+            b'0'..=b'9' => digit_seen = true,
+            b',' | b'.' if !separator_seen => separator_seen = true,
+            _ => return None,
+        }
+    }
+    if !digit_seen {
+        return None;
+    }
+    Decimal::from_str(&value.replace(',', ".")).ok()
+}
+
 /// Parse HISAL (balance response).
 pub(crate) fn parse_hisal(seg: &RawSegment) -> Option<AccountBalance> {
     // HISAL structure (all versions v5-v7):
@@ -276,11 +292,11 @@ pub(crate) fn parse_hisal(seg: &RawSegment) -> Option<AccountBalance> {
     }
 
     let dc_indicator = bal_deg.get_str(0);
-    let amount_str = bal_deg.get_str(1).replace(',', ".");
+    let amount_str = bal_deg.get_str(1);
     let currency = bal_deg.get_str(2);
     let date_str = bal_deg.get_str(3);
 
-    let amount = Decimal::from_str(&amount_str).ok()?;
+    let amount = parse_unsigned_amount(&amount_str)?;
     let final_amount = match dc_indicator.as_str() {
         "D" => -amount,
         "C" => amount,
@@ -310,12 +326,12 @@ pub(crate) fn parse_hisal(seg: &RawSegment) -> Option<AccountBalance> {
             (None, None)
         } else {
             let pdc = pend_deg.get_str(0);
-            let pamt_str = pend_deg.get_str(1).replace(',', ".");
+            let pamt_str = pend_deg.get_str(1);
             let pcurrency = pend_deg.get_str(2);
             if pcurrency.is_empty() || pcurrency != final_currency {
                 return None;
             }
-            let amount = Decimal::from_str(&pamt_str).ok()?;
+            let amount = parse_unsigned_amount(&pamt_str)?;
             let pamt = match pdc.as_str() {
                 "D" => -amount,
                 "C" => amount,
@@ -377,11 +393,12 @@ pub(crate) fn extract_mt940_data(
 ) -> crate::error::Result<Mt940ExtractedData> {
     let mut booked = Vec::new();
     let mut pending = Vec::new();
-
+    let mut found = false;
     for seg in segments {
         if seg.segment_type() != "HIKAZ" {
             continue;
         }
+        found = true;
         // DEG 1 is mandatory even when the bank explicitly reports no data.
         let booked_deg = seg.deg(1);
         if seg.deg_count() <= 1 || booked_deg.len() != 1 {
@@ -404,6 +421,11 @@ pub(crate) fn extract_mt940_data(
                 pending.extend_from_slice(&data);
             }
         }
+    }
+    if !found {
+        return Err(crate::error::FinTSError::Parse(
+            "HIKAZ response is missing transaction data".into(),
+        ));
     }
 
     Ok(Mt940ExtractedData { booked, pending })
@@ -1008,7 +1030,7 @@ mod tests {
 
         let booked = parse_segment("HIKAZ:7:7+@3@abc'");
         assert_eq!(extract_mt940_data(&[booked]).unwrap().booked, b"abc");
-        assert!(extract_mt940_data(&[]).unwrap().booked.is_empty());
+        assert!(extract_mt940_data(&[]).is_err());
     }
 
     #[test]
@@ -1018,6 +1040,10 @@ mod tests {
             "HISAL:1:7+account+name++C:12,00::20260315'",
             "HISAL:1:7+account+name++C:12,00:EUR:20260315+X:1,00:EUR:20260315'",
             "HISAL:1:7+account+name++C:12,00:EUR:20260315+C:1,00::20260315'",
+            "HISAL:1:7+account+name++D:-12,00:EUR:20260315'",
+            "HISAL:1:7+account+name++C:+12,00:EUR:20260315'",
+            "HISAL:1:7+account+name++C:1,2,3:EUR:20260315'",
+            "HISAL:1:7+account+name++C:12,00:EUR:20260315+D:-1,00:EUR:20260315'",
         ] {
             assert!(parse_hisal(&parse_segment(segment)).is_none(), "{segment}");
         }
