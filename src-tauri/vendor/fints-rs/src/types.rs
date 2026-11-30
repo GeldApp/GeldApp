@@ -452,7 +452,11 @@ impl ResponseCode {
         for i in 1..seg.deg_count() {
             let d = seg.deg(i);
             let code = d.get_str(0);
-            if d.len() < 3 || code.is_empty() {
+            if d.len() < 3
+                || code.len() != 4
+                || !code.bytes().all(|byte| byte.is_ascii_digit())
+                || d.0.iter().any(|element| matches!(element, DataElement::Binary(_)))
+            {
                 return Err(FinTSError::Parse(
                     "Malformed FinTS response code group".into(),
                 ));

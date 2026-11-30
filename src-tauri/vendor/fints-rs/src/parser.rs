@@ -32,12 +32,7 @@ impl DataElement {
     pub fn as_text(&self) -> String {
         match self {
             DataElement::Text(s) => s.clone(),
-            DataElement::Empty => String::new(),
-            DataElement::Binary(b) => {
-                // Try ISO-8859-1 decoding for binary
-                let (cow, _, _) = encoding_rs::WINDOWS_1252.decode(b);
-                cow.into_owned()
-            }
+            DataElement::Empty | DataElement::Binary(_) => String::new(),
         }
     }
 
@@ -178,6 +173,9 @@ fn parse_segment(data: &[u8], start: usize) -> Result<(RawSegment, usize)> {
 
         match data[pos] {
             b'?' => {
+                if !need_new_de && matches!(current_deg.0.last(), Some(DataElement::Binary(_))) {
+                    return Err(FinTSError::Parse("Text adjacent to binary data element".into()));
+                }
                 // Escape: next character is literal
                 pos += 1;
                 if pos >= len {
@@ -197,6 +195,9 @@ fn parse_segment(data: &[u8], start: usize) -> Result<(RawSegment, usize)> {
                 pos += 1;
             }
             b'@' => {
+                if !need_new_de {
+                    return Err(FinTSError::Parse("Binary data must begin a data element".into()));
+                }
                 // Binary data: @<length>@<bytes>
                 pos += 1;
                 let num_start = pos;
@@ -260,6 +261,9 @@ fn parse_segment(data: &[u8], start: usize) -> Result<(RawSegment, usize)> {
                 return Ok((RawSegment { degs }, pos));
             }
             _ => {
+                if !need_new_de && matches!(current_deg.0.last(), Some(DataElement::Binary(_))) {
+                    return Err(FinTSError::Parse("Text adjacent to binary data element".into()));
+                }
                 // Regular character data — accumulate until next separator
                 let char_start = pos;
                 while pos < len
@@ -362,6 +366,26 @@ mod tests {
     }
 
     #[test]
+    fn binary_elements_require_boundaries_and_are_not_text() {
+        for data in [
+            &b"TEST:1:1+12@3@EUR'"[..],
+            &b"TEST:1:1+@2@12EUR'"[..],
+            &b"TEST:1:1+@2@12?+x'"[..],
+            &b"TEST:1:1+@0@@0@'"[..],
+            &b"HISAL:1:7+account+name+EUR+C:12@3@EUR:20260315'"[..],
+        ] {
+            assert!(parse_message(data).is_err(), "{data:?}");
+        }
+        let segments = parse_message(b"TEST:1:1+prefix?:text:@3@a+'+@0@+next'").unwrap();
+        let seg = &segments[0];
+        assert_eq!(seg.deg(1).get_str(0), "prefix:text");
+        assert_eq!(seg.deg(1).get(1).as_bytes(), Some(&b"a+'"[..]));
+        assert_eq!(seg.deg(1).get_str(1), "");
+        assert_eq!(seg.deg(2).get(0).as_bytes(), Some(&b""[..]));
+        assert_eq!(seg.deg(3).get_str(0), "next");
+    }
+
+    #[test]
     fn requires_unescaped_terminators_outside_binary_data() {
         for data in [
             &b"TEST:1:1+value"[..],
@@ -374,7 +398,7 @@ mod tests {
         for data in [
             &b"TEST:1:1+value?''"[..],
             &b"TEST:1:1+@1@''"[..],
-            &b"TEST:1:1+@3@'?' \x20' \r\n"[..],
+            &b"TEST:1:1+@3@'?'' \x20 \r\n"[..],
         ] {
             assert!(parse_inner_segments(data).is_ok(), "{data:?}");
         }

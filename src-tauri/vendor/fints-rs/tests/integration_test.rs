@@ -103,8 +103,8 @@ async fn test_sync_dialog() {
 
     // UPD: should have accounts
     assert!(!synced.bank_params().accounts_from_upd.is_empty(), "Should have accounts from UPD");
-    let has_test = synced.bank_params().accounts_from_upd.iter().any(|a| a.iban.as_str() == "DE111234567800000001");
-    assert!(has_test, "Should have test account DE111234567800000001");
+    let has_test = synced.bank_params().accounts_from_upd.iter().any(|a| a.iban.as_str() == "DE17123456780000000001");
+    assert!(has_test, "Should have test account DE17123456780000000001");
 
     // HIPINS: should know which ops need TAN
     assert!(!synced.bank_params().operation_tan_required.is_empty(), "HIPINS should be parsed");
@@ -179,7 +179,7 @@ async fn test_transactions_with_pagination() {
     let (mut open, _) = dialog.init_no_tan().await.expect("init failed");
 
     // Create a validated Account
-    let account = Account::new("DE111234567800000001", "GENODE23X42").unwrap();
+    let account = Account::new("DE17123456780000000001", "GENODE23X42").unwrap();
 
     let start = chrono::NaiveDate::from_ymd_opt(2015, 1, 1).unwrap();
     let end_date = chrono::NaiveDate::from_ymd_opt(2015, 12, 31).unwrap();
@@ -262,7 +262,7 @@ async fn test_sepa_accounts_from_upd() {
 
     assert!(!accounts.is_empty(), "Should have at least one account from UPD");
     assert!(
-        accounts.iter().any(|a| a.iban.as_str() == "DE111234567800000001"),
+        accounts.iter().any(|a| a.iban.as_str() == "DE17123456780000000001"),
         "Should have test account, got: {:?}",
         accounts.iter().map(|a| &a.iban).collect::<Vec<_>>()
     );
@@ -286,7 +286,7 @@ async fn missing_hikaz_fails_first_and_continuation_pages() {
         let (params, sys_id) = synced.end().await.expect("end");
         let (mut open, _) = mock_dialog(port).with_system_id(&sys_id)
             .with_params(&params).init_no_tan().await.expect("init");
-        let account = Account::new("DE111234567800000001", "GENODE23X42").unwrap();
+        let account = Account::new("DE17123456780000000001", "GENODE23X42").unwrap();
         let start = chrono::NaiveDate::from_ymd_opt(2015, 1, 1).unwrap();
         let end = chrono::NaiveDate::from_ymd_opt(2015, 12, 31).unwrap();
         let first = open.transactions(&account, start, end, None).await;
@@ -325,7 +325,7 @@ async fn balance_rejects_a_different_or_unverifiable_account() {
     let (params, sys_id) = synced.end().await.expect("end");
     let (mut open, _) = mock_dialog(port).with_system_id(&sys_id)
         .with_params(&params).init_no_tan().await.expect("init");
-    for iban in ["DE11123456780000000002", "DE111234567800000001", "GB29NWBK60161331926819"] {
+    for iban in ["DE87123456780000000002", "DE171234567800000001", "GB29NWBK60161331926819"] {
         let account = Account::new(iban, "GENODE23X42").unwrap();
         assert!(matches!(open.balance(&account).await, Err(fints::error::FinTSError::Parse(_))), "{iban}");
     }

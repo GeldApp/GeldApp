@@ -1417,14 +1417,14 @@ mod parameter_refresh_tests {
         let mut params = BankParams::new();
         params.accounts_from_upd = vec![parse_hiupd(
             &parser::parse_message(
-                b"HIUPD:1:6+1::280:12345678+DE111234567800000001+user++EUR+Owner++Old account'",
+                b"HIUPD:1:6+1::280:12345678+DE17123456780000000001+user++EUR+Owner++Old account'",
             )
             .unwrap()[0],
         )
         .unwrap()];
         params.upd_segments = parser::parse_message(b"HIUPD:1:6+old'").unwrap();
         let response = response_from_segments(
-            b"HIUPA:1:4:4+user+7+0'HIUPD:2:6+2::280:12345678+DE111234567800000002+user++EUR+Owner++New account'",
+            b"HIUPA:1:4:4+user+7+0'HIUPD:2:6+2::280:12345678+DE87123456780000000002+user++EUR+Owner++New account'",
         );
 
         params.ingest_response(&response, &mut SystemId::unassigned()).unwrap();
@@ -1433,7 +1433,7 @@ mod parameter_refresh_tests {
         assert_eq!(params.accounts_from_upd.len(), 1);
         assert_eq!(
             params.accounts_from_upd[0].iban.as_str(),
-            "DE111234567800000002"
+            "DE87123456780000000002"
         );
         assert_eq!(params.upd_segments.len(), 1);
     }
@@ -1495,6 +1495,12 @@ mod envelope_tests {
             &b"HIRMG:4:2+0020::OK+::missing code'"[..],
             &b"HIRMG:4:2+0020::OK'HIRMS:5:2+9040:'"[..],
             &b"HIRMG:4:2+0020::OK'HIRMS:5:2'"[..],
+            &b"HIRMG:4:2+0020::OK'HIRMS:5:2+003::TAN required'"[..],
+            &b"HIRMG:4:2+003::TAN required'"[..],
+            &b"HIRMG:4:2+0020::OK'HIRMS:5:2+00030::TAN required'"[..],
+            &b"HIRMG:4:2+0020::OK'HIRMS:5:2+00a0::TAN required'"[..],
+            &b"HIRMG:4:2+@4@0030::TAN required'"[..],
+            &b"HIRMG:4:2+0020::OK'HIRMS:5:2+0030::TAN required:@1@x'"[..],
         ] {
             assert!(
                 matches!(parse(&response_with_payload(payload)), Err(FinTSError::Parse(_))),
@@ -1506,6 +1512,11 @@ mod envelope_tests {
         ))
         .unwrap();
         assert!(matches!(response.check_errors(), Err(FinTSError::Auth(_))));
+        let response = parse(&response_with_payload(
+            b"HIRMG:4:2+0020::OK'HIRMS:5:2+0030::TAN required'",
+        )).unwrap();
+        assert!(response.needs_tan());
+        assert!(matches!(tan_challenge_or_error(&response), Err(FinTSError::TanRequired)));
         let unwrapped = b"HNHBK:1:3+0+300+0+1'HIRMG:3:2+9800::Rejected+9040'HNHBS:4:1+1'";
         assert!(matches!(parse(unwrapped), Err(FinTSError::Parse(_))));
     }
@@ -1514,7 +1525,7 @@ mod envelope_tests {
     fn rejects_unterminated_inner_financial_and_account_segments() {
         for segment in [
             &b"HISAL:5:7+1::280:12345678+name+EUR+C:1:EUR:20260315"[..],
-            &b"HIUPD:5:6+1::280:12345678+DE111234567800000001+test1++EUR+Fullname++Girokonto"[..],
+            &b"HIUPD:5:6+1::280:12345678+DE17123456780000000001+test1++EUR+Fullname++Girokonto"[..],
             &b"HIUPD:5:6+name?'"[..],
             &b"HISAL:5:7+@1@'"[..],
         ] {
@@ -1525,7 +1536,7 @@ mod envelope_tests {
                 "{segment:?}"
             );
         }
-        let valid = b"HIRMG:4:2+0020::OK'HIUPD:5:6+1::280:12345678+DE111234567800000001+test1++EUR+Fullname++Girokonto'HISAL:6:7+1::280:12345678+name+EUR+C:1:EUR:20260315'";
+        let valid = b"HIRMG:4:2+0020::OK'HIUPD:5:6+1::280:12345678+DE17123456780000000001+test1++EUR+Fullname++Girokonto'HISAL:6:7+1::280:12345678+name+EUR+C:1:EUR:20260315'";
         assert!(parse(&response_with_payload(valid)).is_ok());
     }
 

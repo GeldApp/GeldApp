@@ -7,37 +7,6 @@ use std::str::FromStr;
 use crate::parser::RawSegment;
 use crate::types::*;
 
-/// Heuristic check if a string looks like an IBAN.
-/// IBANs are 15-34 characters: 2-letter country code + 2-digit check + BBAN.
-fn looks_like_iban(s: &str) -> bool {
-    let len = s.len();
-    if !(15..=34).contains(&len) {
-        return false;
-    }
-    let bytes = s.as_bytes();
-    // First 2 chars must be uppercase letters (country code)
-    bytes[0].is_ascii_uppercase()
-        && bytes[1].is_ascii_uppercase()
-        // Next 2 chars must be digits (check digits)
-        && bytes[2].is_ascii_digit()
-        && bytes[3].is_ascii_digit()
-        // Rest must be alphanumeric
-        && bytes[4..].iter().all(|b| b.is_ascii_alphanumeric())
-}
-
-/// Heuristic check if a string looks like a BIC/SWIFT code.
-/// BICs are 8 or 11 characters: 4 alpha (bank) + 2 alpha (country) + 2 alnum (location) [+ 3 alnum (branch)].
-fn looks_like_bic(s: &str) -> bool {
-    let len = s.len();
-    if len != 8 && len != 11 {
-        return false;
-    }
-    let bytes = s.as_bytes();
-    // First 6 chars must be alphabetic (bank code + country code)
-    bytes[..6].iter().all(|b| b.is_ascii_alphabetic())
-        // Remaining chars must be alphanumeric (location + optional branch)
-        && bytes[6..].iter().all(|b| b.is_ascii_alphanumeric())
-}
 
 /// Parse TAN methods from HITANS response segment(s).
 /// HITANS contains TwoStepParameters (one per supported TAN method) in its DEGs.
@@ -221,33 +190,54 @@ pub(crate) fn parse_hispa(seg: &RawSegment) -> Vec<SepaAccount> {
 
 /// Parse HIUPD (User Parameter Data) for account info including owner/product name.
 pub(crate) fn parse_hiupd(seg: &RawSegment) -> Option<SepaAccount> {
-    // HIUPD: DEG1=header, DEG2=account(KTO), DEG3=customer_id, DEG4=upd_usage, DEG5=account_type?,
-    //        DEG6=currency?, DEG7=owner_name1, DEG8=owner_name2?, DEG9=product_name?
-    if seg.deg_count() < 3 {
+    // HIUPD v6 specifies the IBAN in DEG 2, not in an arbitrary later field.
+    // We can only bind a domestic KTO to a German IBAN when the complete BBAN
+    // matches and no separately addressed sub-account is present.
+    if seg.segment_version() != 6 || seg.deg_count() < 3 {
         return None;
     }
-
     let acct_deg = seg.deg(1);
-    let account_number = acct_deg.get_str(0);
-    let sub_account = acct_deg.get_str(1);
-    let blz = acct_deg.get_str(3);
-    if [0, 2, 3].iter().any(|&i| acct_deg.get(i).as_str().map_or(true, str::is_empty)) {
+    if acct_deg.len() != 4
+        || acct_deg.0.iter().any(|element| matches!(element, crate::parser::DataElement::Binary(_)))
+        || seg.deg(2).len() != 1
+    {
         return None;
     }
-
-    // IBAN and BIC might be at the end of the segment or in specific positions.
-    // Some banks put IBAN at DEG index ~10+, so we scan all DEGs heuristically.
-    let mut iban = String::new();
-    let mut bic = String::new();
-
-    for i in 1..seg.deg_count() {
-        let s = seg.deg(i).get_str(0);
-        if iban.is_empty() && looks_like_iban(&s) {
-            iban = s.clone();
-        } else if bic.is_empty() && i > 1 && looks_like_bic(&s) {
-            bic = s;
-        }
+    let account_number = acct_deg.get(0).as_str()?;
+    let sub_account = acct_deg.get_str(1);
+    let country = acct_deg.get(2).as_str()?;
+    let blz = acct_deg.get(3).as_str()?;
+    let iban = seg.deg(2).get(0).as_str()?;
+    let bytes = iban.as_bytes();
+    if bytes.len() != 22
+        || &bytes[..2] != b"DE"
+        || !bytes[2..].iter().all(u8::is_ascii_digit)
+        || &bytes[2..4] < &b"02"[..]
+        || &bytes[2..4] > &b"98"[..]
+        || country != "280"
+        || blz.len() != 8
+        || blz.as_bytes() != &bytes[4..12]
+        || account_number.is_empty()
+        || account_number.len() > 10
+        || !account_number.bytes().all(|byte| byte.is_ascii_digit())
+        || !sub_account.is_empty()
+        || !bytes[12..22 - account_number.len()].iter().all(|byte| *byte == b'0')
+        || &bytes[22 - account_number.len()..] != account_number.as_bytes()
+    {
+        return None;
     }
+    // ISO 13616: move the country and check digits behind the BBAN (DE = 1314).
+    let remainder = bytes[4..].iter().copied()
+        .chain(b"1314".iter().copied())
+        .chain(bytes[2..4].iter().copied())
+        .fold(0u32, |rem, digit| (rem * 10 + u32::from(digit - b'0')) % 97);
+    if remainder != 1 {
+        return None;
+    }
+    let account_number = account_number.to_owned();
+    let blz = blz.to_owned();
+    let iban = iban.to_owned();
+    let bic = String::new();
 
     let owner = read_opt_str(seg, 6, 0).or_else(|| read_opt_str(seg, 7, 0));
     let product_name = read_opt_str(seg, 8, 0).or_else(|| read_opt_str(seg, 9, 0));
@@ -289,6 +279,11 @@ pub(crate) fn parse_hisal(seg: &RawSegment) -> Option<AccountBalance> {
     // The booked balance DEG format: debit_credit:amount:currency:date
     let balance_deg_idx = 4;
     let bal_deg = seg.deg(balance_deg_idx);
+    if (3..seg.deg_count().min(8)).any(|index| {
+        seg.deg(index).0.iter().any(|element| matches!(element, crate::parser::DataElement::Binary(_)))
+    }) {
+        return None;
+    }
 
     if bal_deg.len() < 3 {
         return None;
@@ -741,37 +736,6 @@ mod tests {
         segments.into_iter().next().unwrap()
     }
 
-    // ── IBAN / BIC heuristics ──────────────────────────────────────────
-
-    #[test]
-    fn test_looks_like_iban_valid() {
-        assert!(looks_like_iban("DE89370400440532013000"));
-        assert!(looks_like_iban("GB29NWBK60161331926819"));
-        assert!(looks_like_iban("FR7630006000011234567890189"));
-    }
-
-    #[test]
-    fn test_looks_like_iban_invalid() {
-        assert!(!looks_like_iban(""));
-        assert!(!looks_like_iban("DE89")); // too short
-        assert!(!looks_like_iban("1234567890123456")); // no country code
-        assert!(!looks_like_iban("de89370400440532013000")); // lowercase country
-    }
-
-    #[test]
-    fn test_looks_like_bic_valid() {
-        assert!(looks_like_bic("COBADEFF")); // 8 chars
-        assert!(looks_like_bic("COBADEFFXXX")); // 11 chars
-        assert!(looks_like_bic("BYLADEM1001")); // 11 chars with digits in location/branch
-    }
-
-    #[test]
-    fn test_looks_like_bic_invalid() {
-        assert!(!looks_like_bic(""));
-        assert!(!looks_like_bic("COBADE")); // too short (6)
-        assert!(!looks_like_bic("COBADEFF1")); // wrong length (9)
-        assert!(!looks_like_bic("12BADEFFXXX")); // digits in bank code
-    }
 
     // ── Simple parsers ─────────────────────────────────────────────────
 
@@ -1058,12 +1022,48 @@ mod tests {
     }
 
     #[test]
-    fn hiupd_requires_all_mandatory_account_fields() {
-        for account in ["::280:12345678", "1:::12345678", "1::280:", "1", ""] {
-            let segment = format!("HIUPD:1:6+{account}+customer'");
-            assert!(parse_hiupd(&parse_segment(&segment)).is_none(), "{account}");
+    fn hiupd_binds_only_the_designated_german_iban_to_the_domestic_account() {
+        let valid = "HIUPD:1:6+532013000::280:37040044+DE89370400440532013000+customer++EUR+Owner++Product'";
+        let account = parse_hiupd(&parse_segment(valid)).unwrap();
+        assert_eq!(account.iban.as_str(), "DE89370400440532013000");
+        assert_eq!(account.account_number, "532013000");
+        assert!(account.sub_account.is_empty());
+        assert_eq!(account.blz.as_str(), "37040044");
+        assert!(parse_hiupd(&parse_segment(
+            "HIUPD:1:6+0532013000::280:37040044+DE89370400440532013000+customer++EUR+Owner'"
+        )).is_some());
+        for segment in [
+            "HIUPD:1:6+532013001::280:37040044+DE89370400440532013000+customer++EUR+Owner'",
+            "HIUPD:1:6+532013000::280:12345678+DE89370400440532013000+customer++EUR+Owner'",
+            "HIUPD:1:6+532013000:1:280:37040044+DE89370400440532013000+customer++EUR+Owner'",
+            "HIUPD:1:6+532013000::999:37040044+DE89370400440532013000+customer++EUR+Owner'",
+            "HIUPD:1:6+532013000::280:37040044+DE00370400440532013000+customer++EUR+Owner'",
+            "HIUPD:1:6+532013000::280:37040044+customer+DE89370400440532013000++EUR+Owner'",
+            "HIUPD:1:6+532013000::280:37040044+GB29NWBK60161331926819+customer++EUR+Owner'",
+            "HIUPD:1:6+532013000::280:37040044:extra+DE89370400440532013000+customer'",
+            "HIUPD:1:5+532013000::280:37040044+DE89370400440532013000+customer'",
+            "HIUPD:1:6+::280:37040044+DE89370400440532013000+customer'",
+            "HIUPD:1:6+@9@532013000::280:37040044+DE89370400440532013000+customer'",
+            "HIUPD:1:6+532013000::280:37040044+@22@DE89370400440532013000+customer'",
+        ] {
+            assert!(parse_hiupd(&parse_segment(segment)).is_none(), "{segment}");
         }
-        assert!(parse_hiupd(&parse_segment("HIUPD:1:6+1::280:12345678+customer'")).is_some());
+    }
+
+    #[test]
+    fn hisal_rejects_binary_in_text_fields() {
+        for segment in [
+            "HISAL:1:7+account+name+EUR+@1@C:12:EUR:20260315'",
+            "HISAL:1:7+account+name+EUR+C:@2@12:EUR:20260315'",
+            "HISAL:1:7+account+name+EUR+C:12:@3@EUR:20260315'",
+            "HISAL:1:7+account+name+@3@EUR+C:12::20260315'",
+            "HISAL:1:7+account+name+EUR+C:12:EUR:20260315+C:@1@1:EUR:20260315'",
+        ] {
+            assert!(parse_hisal(&parse_segment(segment)).is_none(), "{segment}");
+        }
+        assert!(parse_hisal(&parse_segment(
+            "HISAL:1:7+account+name+EUR+C:12:EUR:20260315'"
+        )).is_some());
     }
 
     #[test]
