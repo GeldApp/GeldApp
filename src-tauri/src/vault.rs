@@ -186,8 +186,9 @@ impl VaultSession {
         let data = decrypt_data(&key, &envelope).map_err(|_| {
             "Vault authentication failed. The encrypted data was not changed.".to_string()
         })?;
-        validate_data(
+        validate_ledger(
             std::str::from_utf8(&data).map_err(|_| "Vault data is invalid".to_string())?,
+            false,
         )?;
         *self
             .key
@@ -209,8 +210,9 @@ impl VaultSession {
         let data = decrypt_data(&key, &envelope).map_err(|_| {
             "Biometric key does not match this vault. Use your passphrase.".to_string()
         })?;
-        validate_data(
+        validate_ledger(
             std::str::from_utf8(&data).map_err(|_| "Vault data is invalid".to_string())?,
+            false,
         )?;
         *self
             .key
@@ -262,8 +264,9 @@ impl VaultSession {
         let data = decrypt_data(&key, &envelope).map_err(|_| {
             "Previous vault authentication failed. Existing files were left unchanged.".to_string()
         })?;
-        validate_data(
+        validate_ledger(
             std::str::from_utf8(&data).map_err(|_| "Previous vault data is invalid".to_string())?,
+            false,
         )?;
         // Obtain every fallible local prerequisite before deleting the biometric key.
         let mut rejected_id_bytes = [0; 8];
@@ -406,6 +409,12 @@ impl VaultSession {
 }
 
 fn validate_data(data: &str) -> Result<(), String> {
+    validate_ledger(data, true)
+}
+
+// Previously persisted, authenticated ledgers retain the original schema and
+// size checks, but may predate the text and collection limits on new writes.
+fn validate_ledger(data: &str, enforce_new_limits: bool) -> Result<(), String> {
     if data.len() > MAX_LEDGER {
         return Err("Ledger exceeds 30 MB".into());
     }
@@ -416,21 +425,23 @@ fn validate_data(data: &str) -> Result<(), String> {
     if ledger.version != 1 {
         return Err("Unsupported ledger version".into());
     }
-    if ledger.accounts.len() > MAX_ACCOUNTS
-        || ledger.transactions.len() > MAX_TRANSACTIONS
-        || ledger.budgets.len() > MAX_BUDGETS
-        || ledger.drafts.len() > MAX_DRAFTS
+    if enforce_new_limits
+        && (ledger.accounts.len() > MAX_ACCOUNTS
+            || ledger.transactions.len() > MAX_TRANSACTIONS
+            || ledger.budgets.len() > MAX_BUDGETS
+            || ledger.drafts.len() > MAX_DRAFTS)
     {
         return Err("Ledger exceeds supported collection limits".into());
     }
     let mut account_ids = HashSet::new();
     for account in &ledger.accounts {
         if !account_ids.insert(&account.id)
-            || account.id.len() > MAX_ID
-            || account.name.len() > MAX_TEXT
-            || account.bank.len() > MAX_TEXT
-            || account.iban.len() > 64
-            || account.color.len() > 64
+            || (enforce_new_limits
+                && (account.id.len() > MAX_ID
+                    || account.name.len() > MAX_TEXT
+                    || account.bank.len() > MAX_TEXT
+                    || account.iban.len() > 64
+                    || account.color.len() > 64))
             || !["Current account", "Savings", "Cash"].contains(&account.kind.as_str())
             || !safe_integer(account.balance)
         {
@@ -440,10 +451,11 @@ fn validate_data(data: &str) -> Result<(), String> {
     let mut transaction_ids = HashSet::new();
     for transaction in &ledger.transactions {
         if !transaction_ids.insert(&transaction.id)
-            || transaction.id.len() > MAX_ID
-            || transaction.account_id.len() > MAX_ID
-            || transaction.merchant.len() > MAX_TEXT
-            || transaction.note.len() > MAX_TEXT
+            || (enforce_new_limits
+                && (transaction.id.len() > MAX_ID
+                    || transaction.account_id.len() > MAX_ID
+                    || transaction.merchant.len() > MAX_TEXT
+                    || transaction.note.len() > MAX_TEXT))
             || !account_ids.contains(&transaction.account_id)
             || !valid_category(&transaction.category)
             || !valid_date(&transaction.date)
@@ -453,7 +465,7 @@ fn validate_data(data: &str) -> Result<(), String> {
         }
     }
     for budget in &ledger.budgets {
-        if budget.id.len() > MAX_ID
+        if (enforce_new_limits && budget.id.len() > MAX_ID)
             || !valid_category(&budget.category)
             || !safe_integer(budget.limit)
             || budget.limit <= 0
@@ -462,11 +474,12 @@ fn validate_data(data: &str) -> Result<(), String> {
         }
     }
     for draft in &ledger.drafts {
-        if draft.id.len() > MAX_ID
-            || draft.account_id.len() > MAX_ID
-            || draft.recipient.len() > MAX_TEXT
-            || draft.iban.len() > 64
-            || draft.reference.len() > MAX_TEXT
+        if (enforce_new_limits
+            && (draft.id.len() > MAX_ID
+                || draft.account_id.len() > MAX_ID
+                || draft.recipient.len() > MAX_TEXT
+                || draft.iban.len() > 64
+                || draft.reference.len() > MAX_TEXT))
             || !account_ids.contains(&draft.account_id)
             || !safe_integer(draft.amount)
             || draft.amount <= 0
@@ -999,6 +1012,93 @@ mod tests {
             session.load(directory.path()).unwrap().as_deref(),
             Some(LEDGER)
         );
+    }
+
+    #[test]
+    fn authenticated_legacy_limits_allow_unlock_and_recovery_but_not_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let passphrase = "legacy aes-gcm fixture passphrase";
+        let mut envelope: VaultFile =
+            serde_json::from_str(include_str!("../tests/fixtures/vault-v1-aes-gcm-0.10.json"))
+                .unwrap();
+        let key = unwrap_key(passphrase, &envelope).unwrap();
+        let budgets = r#"{"id":"b","category":"Groceries","limit":1},"#.repeat(MAX_BUDGETS);
+        let ledger = format!(
+            r#"{{"version":1,"accounts":[{{"id":"a","name":"{}","bank":"","iban":"","balance":0,"color":"","kind":"Cash"}}],"transactions":[],"budgets":[{}{{"id":"last","category":"Groceries","limit":1}}],"drafts":[]}}"#,
+            "x".repeat(MAX_TEXT + 1),
+            budgets
+        );
+        let nonce = decode_exact::<12>(&envelope.data_nonce).unwrap();
+        envelope.ciphertext =
+            B64.encode(encrypt(&key, &nonce, ledger.as_bytes(), DATA_AAD).unwrap());
+        let original = serde_json::to_vec(&envelope).unwrap();
+        fs::write(vault_path(directory.path()), &original).unwrap();
+        let session = VaultSession::new();
+        assert!(session
+            .unlock(directory.path(), "wrong passphrase")
+            .is_err());
+        assert!(!session.status(directory.path()).unwrap().unlocked);
+        session.unlock(directory.path(), passphrase).unwrap();
+        assert_eq!(
+            session.load(directory.path()).unwrap().as_deref(),
+            Some(ledger.as_str())
+        );
+        assert!(session.save(directory.path(), &ledger).is_err());
+        assert_eq!(fs::read(vault_path(directory.path())).unwrap(), original);
+        session.lock().unwrap();
+
+        fs::write(previous_path(directory.path()), &original).unwrap();
+        fs::write(vault_path(directory.path()), b"damaged current vault").unwrap();
+        assert!(session
+            .recover_previous_with_cleanup(directory.path(), "wrong passphrase", || {
+                panic!("authentication failure must not delete the biometric key")
+            })
+            .is_err());
+        assert_eq!(
+            fs::read(vault_path(directory.path())).unwrap(),
+            b"damaged current vault"
+        );
+        assert_eq!(fs::read(previous_path(directory.path())).unwrap(), original);
+        session
+            .recover_previous_with_cleanup_and_entropy(
+                directory.path(),
+                passphrase,
+                || Ok(()),
+                |bytes| {
+                    bytes.fill(0);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            session.load(directory.path()).unwrap().as_deref(),
+            Some(ledger.as_str())
+        );
+        assert_eq!(fs::read(previous_path(directory.path())).unwrap(), original);
+        assert_eq!(
+            fs::read(directory.path().join("vault.rejected-0.enc")).unwrap(),
+            b"damaged current vault"
+        );
+        assert!(session.save(directory.path(), &ledger).is_err());
+
+        let new_directory = tempfile::tempdir().unwrap();
+        let new_session = VaultSession::new();
+        assert!(new_session
+            .setup(new_directory.path(), PASS, &ledger)
+            .is_err());
+        let text_only = ledger.replace(&budgets, "");
+        let collection_only = ledger.replace(&"x".repeat(MAX_TEXT + 1), "x");
+        assert!(new_session
+            .setup(new_directory.path(), PASS, &text_only)
+            .is_err());
+        assert!(new_session
+            .setup(new_directory.path(), PASS, &collection_only)
+            .is_err());
+        fs::write(new_directory.path().join("ledger.json"), &ledger).unwrap();
+        assert!(new_session
+            .migrate(new_directory.path(), PASS, "ledger.json")
+            .is_err());
+        assert!(!vault_exists(new_directory.path()));
     }
 
     #[test]

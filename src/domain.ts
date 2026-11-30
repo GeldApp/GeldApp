@@ -73,19 +73,20 @@ export function exportCsv(transactions: Transaction[]) {
 }
 export function parseCsv(text: string, accountId: string): Transaction[] {
   if (utf8ByteLength(text, MAX_CSV_BYTES) > MAX_CSV_BYTES) throw new Error('CSV exceeds the 15 MB import limit.');
-  const rows: string[][] = []; let row: string[] = [], field = '', quoted = false, closedQuote = false;
+  const rows: string[][] = []; let row: string[] = [], field = '', quoted = false, closedQuote = false, recordStarted = false;
   const pushRow = () => {
+    if (!recordStarted) return;
     if (row.length >= 5) throw new Error('CSV supports at most five columns.');
     row.push(field); field = '';
-    if (row.some(Boolean)) {
-      if (rows.length >= MAX_TRANSACTIONS + 1) throw new Error('Import up to 10,000 rows at a time.');
-      rows.push(row);
-    }
+    if (rows.length >= MAX_TRANSACTIONS + 1) throw new Error('Import up to 10,000 rows at a time.');
+    rows.push(row);
     row = [];
+    recordStarted = false;
   };
   text = text.replace(/^\uFEFF/, '');
   for (let i=0; i<text.length; i++) {
     const c=text[i];
+    if (quoted || (c!=='\n' && c!=='\r')) recordStarted = true;
     if (quoted) {
       if (c==='"') { if (text[i+1]==='"') { field+='"'; i++; } else { quoted=false; closedQuote=true; } }
       else field+=c;

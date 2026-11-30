@@ -30,6 +30,32 @@ describe('CSV import',()=>{
   expect(()=>parseCsv('date,merchant,amount\n2026-11-15,Shop,1,extra','n26')).toThrow('column count');
   expect(()=>parseCsv('date,merchant,amount,category,note,extra\n2026-11-15,Shop,1,Other,,x','n26')).toThrow('five columns');
  });
+ it('skips only physical blank lines, preserving newlines inside quoted fields',()=>{
+  const csv='\uFEFF\r\n\ndate,merchant,amount,note\r\n\r\n2026-01-01,Test,1,"first\n\nlast"\n\n2026-01-02,Other,2,ok\r\n\r\n';
+  expect(parseCsv(csv,'n26').map(({date,merchant,amount,note})=>({date,merchant,amount,note}))).toEqual([
+   {date:'2026-01-01',merchant:'Test',amount:100,note:'first\n\nlast'},
+   {date:'2026-01-02',merchant:'Other',amount:200,note:'ok'},
+  ]);
+ });
+ it('validates delimiter-only and quoted-empty records instead of discarding them',()=>{
+  const header='date,merchant,amount\n', valid='2026-01-01,Test,1';
+  for (const record of [',,','"","",""']) {
+   expect(()=>parseCsv(`${header}${record}\n${valid}`,'n26')).toThrow('Row 2:');
+   expect(()=>parseCsv(`${header}${valid}\n${record}`,'n26')).toThrow('Row 3:');
+  }
+  for (const record of [',','""']) {
+   expect(()=>parseCsv(`${header}${record}\n${valid}`,'n26')).toThrow('column count');
+   expect(()=>parseCsv(`${header}${valid}\n${record}`,'n26')).toThrow('column count');
+  }
+  expect(()=>parseCsv(`${header}2026-01-01,Test,`,'n26')).toThrow();
+ });
+ it('counts empty records but not physical blank lines toward the row limit',()=>{
+  const header='date,merchant,amount\n', valid='2026-01-01,Test,1\n';
+  expect(parseCsv(header+valid.repeat(MAX_TRANSACTIONS)+'\n\r\n','n26')).toHaveLength(MAX_TRANSACTIONS);
+  for (const record of [',,','"","",""']) {
+   expect(()=>parseCsv(header+valid.repeat(MAX_TRANSACTIONS)+record,'n26')).toThrow('10,000');
+  }
+ });
  it('rejects oversized encrypted backup input before decoding',async()=>{
   await expect(decryptBackup(' '.repeat(MAX_BACKUP_BYTES+1),'unused')).rejects.toThrow('42 MB');
  });

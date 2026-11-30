@@ -1,0 +1,50 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { demoLedger } from './demo';
+import { MAX_ACCOUNTS, MAX_TEXT_BYTES } from './domain';
+
+const native = vi.hoisted(() => ({ enabled:false, raw:'', calls:[] as string[] }));
+vi.mock('@tauri-apps/api/core', () => ({
+ isTauri:()=>native.enabled,
+ invoke:async (command:string)=>{native.calls.push(command);if(command==='vault_status')return {vault_exists:true,unlocked:true,legacy_files:[],biometric_enabled:false,biometric_available:false,biometric_supported:false,biometric_signing_entitlements:null,previous_vault_exists:false};if(command==='load_ledger')return native.raw;return undefined;},
+}));
+vi.mock('@tauri-apps/api/app', () => ({ getVersion:async()=> 'test' }));
+import App from './App';
+
+let host:HTMLDivElement;let root:Root;
+const click = async (element:Element) => {await act(async()=>{(element as HTMLElement).click();});};
+function button(text:string) { const result=[...host.querySelectorAll('button')].find(el=>el.textContent?.includes(text));if(!result)throw new Error(`Missing button: ${text}`);return result; }
+function change(element:HTMLInputElement|HTMLTextAreaElement,value:string) {const prototype=element instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(prototype,'value')!.set!.call(element,value);element.dispatchEvent(new Event('input',{bubbles:true}));}
+async function mount() { await act(async()=>{root.render(<App/>);await Promise.resolve();}); }
+beforeEach(()=>{(globalThis as typeof globalThis & {IS_REACT_ACT_ENVIRONMENT:boolean}).IS_REACT_ACT_ENVIRONMENT=true;native.enabled=false;native.raw='';native.calls=[];localStorage.clear();host=document.createElement('div');document.body.appendChild(host);root=createRoot(host);});
+afterEach(async()=>{await act(async()=>root.unmount());host.remove();vi.restoreAllMocks();});
+
+describe('ledger changes in the workspace',()=>{
+ it.each([false,true])('rejects an oversized note and accepts a later edit (native: %s)',async(isNative)=>{
+  const ledger=demoLedger();native.enabled=isNative;native.raw=JSON.stringify(ledger);localStorage.setItem('geldapp.ledger.v1',native.raw);await mount();
+  await click(button('REWE'));const note=host.querySelector('textarea')!;const original=note.value;
+  await act(async()=>{change(note,'é'.repeat(MAX_TEXT_BYTES/2+1));});
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('Cannot save this change');
+  expect(note.value).toBe(original);expect((button('Done') as HTMLButtonElement).disabled).toBe(true);
+  expect(JSON.parse(localStorage.getItem('geldapp.ledger.v1')!).transactions[0].note).toBe(original);expect(native.calls).not.toContain('save_ledger');
+  await act(async()=>{change(note,'A valid later edit');});await click(button('Done'));
+  expect(host.textContent).toContain('Transaction updated.');
+  if(isNative)expect(native.calls).toContain('save_ledger');else expect(JSON.parse(localStorage.getItem('geldapp.ledger.v1')!).transactions[0].note).toBe('A valid later edit');
+ });
+ it('keeps the existing ledger when adding an account would exceed the collection limit',async()=>{
+  const ledger=demoLedger();ledger.accounts=Array.from({length:MAX_ACCOUNTS},(_,i)=>({...ledger.accounts[0],id:i===0?'n26':i===1?'ing':i===2?'cash':`account-${i}`}));localStorage.setItem('geldapp.ledger.v1',JSON.stringify(ledger));await mount();
+  await click(button('Accounts'));await click(button('Add account'));
+  const name=host.querySelector<HTMLInputElement>('input[name="name"]')!,balance=host.querySelector<HTMLInputElement>('input[name="balance"]')!;
+  await act(async()=>{change(name,'New account');change(balance,'0');});
+  await act(async()=>{name.form!.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));});
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('collection limits');expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+  expect(JSON.parse(localStorage.getItem('geldapp.ledger.v1')!).accounts).toHaveLength(MAX_ACCOUNTS);expect(host.textContent).not.toContain('Manual account added.');
+ });
+ it('opens authenticated legacy data in recovery without writing or discarding it',async()=>{
+  const ledger=demoLedger();ledger.transactions[0].note='x'.repeat(MAX_TEXT_BYTES+1);native.enabled=true;native.raw=JSON.stringify(ledger);await mount();
+  expect(host.textContent).toContain('Your vault needs recovery.');expect(host.textContent).toContain('Normal editing is disabled');expect(host.textContent).toContain('Download unencrypted JSON');
+  expect(native.calls).toContain('load_ledger');expect(native.calls).not.toContain('save_ledger');expect(native.raw).toContain(ledger.transactions[0].note);
+ });
+});
