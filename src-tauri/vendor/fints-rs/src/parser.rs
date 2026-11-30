@@ -218,7 +218,7 @@ fn parse_segment(data: &[u8], start: usize) -> Result<(RawSegment, usize)> {
                 })?;
                 pos += 1; // skip closing @
 
-                if pos + bin_len > data.len() {
+                if bin_len > data.len() - pos {
                     return Err(FinTSError::Parse(format!(
                         "Binary data extends past end of message: need {} bytes at pos {}, only {} available",
                         bin_len, pos, data.len() - pos
@@ -375,5 +375,11 @@ mod tests {
         assert_eq!(seg.segment_number(), 4);
         assert_eq!(seg.segment_version(), 2);
         assert_eq!(seg.segment_reference(), Some(3));
+    }
+
+    #[test]
+    fn rejects_binary_lengths_that_overflow_the_end_offset() {
+        let message = format!("TEST:1:1+@{}@'", usize::MAX);
+        assert!(parse_message(message.as_bytes()).is_err());
     }
 }

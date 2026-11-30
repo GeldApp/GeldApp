@@ -221,9 +221,10 @@ impl Response {
         self.global_codes.iter().chain(self.segment_codes.iter())
     }
 
-    /// 0030 = order received, TAN required.
+    /// TAN/pending codes always take precedence over an SCA exemption.
     pub fn needs_tan(&self) -> bool {
-        self.all_codes().any(|c| c.is_tan_required() || c.is_decoupled())
+        self.all_codes()
+            .any(|c| c.is_tan_required() || c.is_decoupled() || c.is_decoupled_pending())
     }
 
     /// 3955 = decoupled TAN (pushTAN initiated).
@@ -338,6 +339,26 @@ impl BankParams {
 
     /// Ingest BPD/UPD/HITANS/HIPINS/HISYN from a response.
     pub fn ingest_response(&mut self, response: &Response, system_id: &mut SystemId) {
+        let refresh_bpd = response
+            .segments
+            .iter()
+            .any(|seg| seg.segment_type() == "HIBPA");
+        let refresh_upd = response
+            .segments
+            .iter()
+            .any(|seg| seg.segment_type() == "HIUPA");
+        if refresh_bpd {
+            self.bpd_segments.clear();
+            self.tan_methods.clear();
+            self.operation_tan_required.clear();
+            self.allowed_security_functions.clear();
+            self.selected_security_function = SecurityFunction::pin_only();
+            self.selected_tan_medium = None;
+        }
+        if refresh_upd {
+            self.upd_segments.clear();
+            self.accounts_from_upd.clear();
+        }
         for seg in &response.segments {
             let stype = seg.segment_type();
             match stype {
@@ -633,7 +654,10 @@ impl Dialog<New> {
 
         // Check for fatal errors (sync dialog should not require TAN)
         if !response.needs_tan() {
-            response.check_errors()?;
+            if let Err(error) = response.check_errors() {
+                let _ = self.send_end().await;
+                return Err(error);
+            }
         }
 
         // Log all BPD parameter segments for diagnostics
@@ -679,21 +703,32 @@ impl Dialog<New> {
         // Response-driven transition per spec:
         if response.needs_tan() {
             if let Some(challenge) = response.get_tan_challenge() {
-                // 0030/3955: TAN required on init → TanPending
                 let challenge = TanChallenge {
                     decoupled: challenge.decoupled || self.params.is_decoupled(),
                     ..challenge
                 };
-                info!("[FinTS] Init requires TAN: decoupled={}", challenge.decoupled);
-                return Ok(InitResult::TanRequired(self.transition(), challenge, response));
+                info!(
+                    "[FinTS] Init requires TAN: decoupled={}",
+                    challenge.decoupled
+                );
+                return Ok(InitResult::TanRequired(
+                    self.transition(),
+                    challenge,
+                    response,
+                ));
             }
+            let _ = self.send_end().await;
+            return Err(FinTSError::TanRequired);
         }
 
-        // 0010/0020 or 3076: dialog opened, no TAN needed → Open
-        response.check_errors()?;
+        if let Err(error) = response.check_errors() {
+            let _ = self.send_end().await;
+            return Err(error);
+        }
         info!("[FinTS] Init opened without TAN");
         Ok(InitResult::Opened(self.transition(), response))
     }
+
 
     /// Initialize WITHOUT HKTAN — PIN-only. Used when bank doesn't require SCA.
     pub async fn init_no_tan(mut self) -> Result<(Dialog<Open>, Response)> {
@@ -706,7 +741,14 @@ impl Dialog<New> {
         let response = self.send_segments(&segments).await?;
         self.extract_dialog_id(&response);
         self.params.ingest_response(&response, &mut self.system_id);
-        response.check_errors()?;
+        if response.needs_tan() {
+            let _ = self.send_end().await;
+            return Err(FinTSError::TanRequired);
+        }
+        if let Err(error) = response.check_errors() {
+            let _ = self.send_end().await;
+            return Err(error);
+        }
         Ok((self.transition(), response))
     }
 }
@@ -815,13 +857,27 @@ pub enum HoldingsResult {
 }
 
 fn tan_challenge_or_error(response: &Response) -> Result<Option<TanChallenge>> {
-    if response.needs_tan() && !response.has_sca_exemption() {
+    if response.needs_tan() {
         return response
             .get_tan_challenge()
             .map(Some)
             .ok_or(FinTSError::TanRequired);
     }
     Ok(None)
+}
+
+fn validated_touchdown(response: &Response) -> Result<Option<TouchdownPoint>> {
+    let touchdown = response.touchdown();
+    if response.all_codes().any(ResponseCode::is_touchdown)
+        && !touchdown
+            .as_ref()
+            .is_some_and(|point| !point.as_str().is_empty())
+    {
+        return Err(FinTSError::Parse(
+            "FinTS continuation response is missing a touchdown point".into(),
+        ));
+    }
+    Ok(touchdown)
 }
 
 // ── Dialog<Open> ─────────────────────────────────────────────────────────────
@@ -923,7 +979,7 @@ impl Dialog<Open> {
 
         // Extract MT940 data
         let mt940 = extract_mt940_data(&response.segments);
-        let td = response.touchdown();
+        let td = validated_touchdown(&response)?;
 
         Ok(TransactionResult::Success(TransactionPage {
             booked: Mt940Data(mt940.booked),
@@ -975,11 +1031,8 @@ impl Dialog<Open> {
             }
         }
 
-        // TAN required but no exemption
-        if response.needs_tan() && !response.has_sca_exemption() {
-            if let Some(challenge) = response.get_tan_challenge() {
-                return Ok(HoldingsResult::NeedTan(challenge));
-            }
+        if let Some(challenge) = tan_challenge_or_error(&response)? {
+            return Ok(HoldingsResult::NeedTan(challenge));
         }
 
         // Check errors
@@ -987,7 +1040,7 @@ impl Dialog<Open> {
 
         // Parse HIWPD segments
         let holdings = parse_hiwpd(&response.segments);
-        let td = response.touchdown();
+        let td = validated_touchdown(&response)?;
 
         if holdings.is_empty() && td.is_none() {
             return Ok(HoldingsResult::Empty);
@@ -1066,24 +1119,62 @@ impl Dialog<TanPending> {
 
 fn parse_response(data: &[u8], expected_msg_num: u16) -> Result<Response> {
     let outer_segments = parser::parse_message(data)?;
+    let has_segment = |segment_type| {
+        outer_segments
+            .iter()
+            .any(|segment| segment.segment_type() == segment_type)
+    };
+    if !has_segment("HNHBK")
+        || !has_segment("HNVSK")
+        || !has_segment("HNVSD")
+        || !has_segment("HNHBS")
+    {
+        return Err(FinTSError::Parse(
+            "Incomplete FinTS response envelope".into(),
+        ));
+    }
 
-    if let Some(hnhbk) = outer_segments.iter().find(|s| s.segment_type() == "HNHBK") {
-        let resp_num = hnhbk.deg(4).get_str(0);
-        let expected = expected_msg_num.to_string();
-        if resp_num != expected && !resp_num.is_empty() {
-            warn!("Message number mismatch: expected {}, got {}", expected, resp_num);
-        }
+    let hnhbk = outer_segments
+        .iter()
+        .find(|segment| segment.segment_type() == "HNHBK")
+        .expect("presence checked");
+    let resp_num = hnhbk.deg(4).get_str(0);
+    if resp_num.is_empty() {
+        return Err(FinTSError::Parse(
+            "FinTS response header is missing its message number".into(),
+        ));
+    }
+    let hnhbs = outer_segments
+        .iter()
+        .find(|segment| segment.segment_type() == "HNHBS")
+        .expect("presence checked");
+    if hnhbs.deg(1).get_str(0).is_empty() {
+        return Err(FinTSError::Parse(
+            "FinTS response trailer is missing its message number".into(),
+        ));
+    }
+    let expected = expected_msg_num.to_string();
+    if resp_num != expected {
+        warn!(
+            "Message number mismatch: expected {}, got {}",
+            expected, resp_num
+        );
     }
 
     let mut all_segments = Vec::new();
     for seg in &outer_segments {
         if seg.segment_type() == "HNVSD" {
-            if let Some(binary) = seg.deg(1).get(0).as_bytes() {
-                match parser::parse_inner_segments(binary) {
-                    Ok(inner) => all_segments.extend(inner),
-                    Err(e) => warn!("Failed to parse HNVSD: {}", e),
-                }
+            let binary = seg
+                .deg(1)
+                .get(0)
+                .as_bytes()
+                .filter(|binary| !binary.is_empty())
+                .ok_or_else(|| FinTSError::Parse("Empty FinTS response payload".into()))?;
+            let inner = parser::parse_inner_segments(binary)?;
+            if inner.is_empty() {
+                return Err(FinTSError::Parse("Empty FinTS response payload".into()));
             }
+            all_segments.extend(inner);
         } else {
             all_segments.push(seg.clone());
         }
@@ -1098,8 +1189,17 @@ fn parse_response(data: &[u8], expected_msg_num: u16) -> Result<Response> {
             _ => {}
         }
     }
+    if global_codes.is_empty() {
+        return Err(FinTSError::Parse(
+            "FinTS response is missing global status codes".into(),
+        ));
+    }
 
-    Ok(Response { segments: all_segments, global_codes, segment_codes })
+    Ok(Response {
+        segments: all_segments,
+        global_codes,
+        segment_codes,
+    })
 }
 
 #[cfg(test)]
@@ -1113,7 +1213,166 @@ mod tan_requirement_tests {
             global_codes: vec![ResponseCode::new("0030", "TAN required")],
             segment_codes: Vec::new(),
         };
-        assert!(matches!(tan_challenge_or_error(&response), Err(FinTSError::TanRequired)));
+        assert!(matches!(
+            tan_challenge_or_error(&response),
+            Err(FinTSError::TanRequired)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod parameter_refresh_tests {
+    use super::*;
+
+    fn response_from_segments(data: &[u8]) -> Response {
+        Response {
+            segments: parser::parse_message(data).unwrap(),
+            global_codes: Vec::new(),
+            segment_codes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn refreshed_bpd_replaces_old_capabilities_and_tan_rules() {
+        let mut params = BankParams::new();
+        params.bpd_segments = parser::parse_message(b"HISALS:1:7'").unwrap();
+        params
+            .operation_tan_required
+            .insert(SegmentType::new("HKSAL"), false);
+        params.tan_methods.push(TanMethod {
+            security_function: SecurityFunction::new("940"),
+            tan_process: TanProcess::TwoStep,
+            name: "old method".into(),
+            needs_tan_medium: true,
+            decoupled_max_polls: 20,
+            wait_before_first_poll: 5,
+            wait_before_next_poll: 5,
+            is_decoupled: true,
+            hktan_version: 7,
+        });
+        let response = response_from_segments(b"HIBPA:1:3+9'HISALS:1:6'");
+
+        params.ingest_response(&response, &mut SystemId::unassigned());
+
+        assert_eq!(params.explicitly_supported_version("HISALS", 7), Some(6));
+        assert!(params.tan_methods.is_empty());
+        assert!(params.needs_tan(&SegmentType::new("HKSAL")));
+        assert_eq!(
+            params.selected_security_function,
+            SecurityFunction::pin_only()
+        );
+        assert!(params.selected_tan_medium.is_none());
+    }
+
+    #[test]
+    fn refreshed_upd_replaces_account_snapshot_and_version() {
+        let mut params = BankParams::new();
+        params.accounts_from_upd = vec![parse_hiupd(
+            &parser::parse_message(
+                b"HIUPD:1:6+1::280:12345678+DE111234567800000001+user++EUR+Owner++Old account'",
+            )
+            .unwrap()[0],
+        )
+        .unwrap()];
+        params.upd_segments = parser::parse_message(b"HIUPD:1:6+old'").unwrap();
+        let response = response_from_segments(
+            b"HIUPA:1:4:4+user+7+0'HIUPD:2:6+2::280:12345678+DE111234567800000002+user++EUR+Owner++New account'",
+        );
+
+        params.ingest_response(&response, &mut SystemId::unassigned());
+
+        assert_eq!(params.upd_version, 7);
+        assert_eq!(params.accounts_from_upd.len(), 1);
+        assert_eq!(
+            params.accounts_from_upd[0].iban.as_str(),
+            "DE111234567800000002"
+        );
+        assert_eq!(params.upd_segments.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod envelope_tests {
+    use super::*;
+
+    fn response_with_payload(payload: &[u8]) -> Vec<u8> {
+        let header = b"HNHBK:1:3+0+300+0+1'HNVSK:2:3+...'";
+        let trailer = b"'HNHBS:3:1+1'";
+        let mut result = header.to_vec();
+        result.extend_from_slice(format!("HNVSD:3:1+@{}@", payload.len()).as_bytes());
+        result.extend_from_slice(payload);
+        result.extend_from_slice(trailer);
+        result
+    }
+
+    #[test]
+    fn rejects_empty_incomplete_and_malformed_response_envelopes() {
+        assert!(parse_response(b"", 1).is_err());
+        assert!(parse_response(b"HNHBK:1:3+0+300+0+1'", 1).is_err());
+        assert!(parse_response(&response_with_payload(b""), 1).is_err());
+        assert!(parse_response(&response_with_payload(b"HIRMG:2:2+0020::OK?"), 1).is_err());
+        assert!(parse_response(&response_with_payload(b"HISAL:2:5+data'"), 1).is_err());
+    }
+
+    #[test]
+    fn parses_well_formed_response_envelope() {
+        let response = parse_response(&response_with_payload(b"HIRMG:4:2+0020::OK'"), 1).unwrap();
+        assert!(response.global_codes[0].kind.is_success());
+    }
+}
+
+#[cfg(test)]
+mod pending_tan_tests {
+    use super::*;
+
+    #[test]
+    fn pending_tan_is_not_hidden_by_an_unrelated_sca_exemption() {
+        for code in ["0030", "3955", "3956"] {
+            let response = Response {
+                segments: Vec::new(),
+                global_codes: vec![ResponseCode::new("3076", "Exemption")],
+                segment_codes: vec![ResponseCode::new(code, "TAN status")],
+            };
+            assert!(response.needs_tan(), "{code} must not be hidden by 3076");
+            assert!(matches!(
+                tan_challenge_or_error(&response),
+                Err(FinTSError::TanRequired)
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod touchdown_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_missing_or_empty_pagination_tokens() {
+        for code in [
+            ResponseCode::new("3040", "More data"),
+            ResponseCode::with_params("3040", "More data", vec![String::new()]),
+        ] {
+            let response = Response {
+                segments: Vec::new(),
+                global_codes: vec![code],
+                segment_codes: Vec::new(),
+            };
+            assert!(validated_touchdown(&response).is_err());
+        }
+
+        let response = Response {
+            segments: Vec::new(),
+            global_codes: vec![ResponseCode::with_params(
+                "3040",
+                "More data",
+                vec!["next-page".to_owned()],
+            )],
+            segment_codes: Vec::new(),
+        };
+        assert_eq!(
+            validated_touchdown(&response).unwrap().unwrap().as_str(),
+            "next-page"
+        );
     }
 }
 

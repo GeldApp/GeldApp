@@ -57,3 +57,12 @@ pub fn all_banks() -> Vec<BankConfig> {
 pub fn bank_by_blz(blz: &str) -> Option<BankConfig> {
     crate::banks_generated::generated_bank_by_blz(blz)
 }
+
+/// Look up a bank's BIC without allocating a `BankConfig`.
+pub fn bic_by_blz(blz: &str) -> Option<&'static str> {
+    let banks = crate::banks_generated::GENERATED_BANKS;
+    banks
+        .binary_search_by(|bank| bank.0.cmp(blz))
+        .ok()
+        .map(|index| banks[index].1)
+}

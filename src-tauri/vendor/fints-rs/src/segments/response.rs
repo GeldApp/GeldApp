@@ -601,7 +601,7 @@ pub(crate) fn parse_hibpa_version(seg: &RawSegment) -> u16 {
 
 /// Parse HIUPA (User Parameter Data header) — extracts UPD version.
 pub(crate) fn parse_hiupa_version(seg: &RawSegment) -> u16 {
-    read_u16(seg, 3, 0)
+    read_u16(seg, 2, 0)
 }
 
 /// Parse HISYN (Synchronization response) — extracts the assigned system ID.
@@ -732,7 +732,7 @@ mod tests {
     #[test]
     fn test_parse_hiupa_version() {
         let seg = parse_segment("HIUPA:6:4:4+test1+7+0'");
-        assert_eq!(parse_hiupa_version(&seg), 0); // version is at DEG 3 index 0
+        assert_eq!(parse_hiupa_version(&seg), 7); // UPD version is DEG 2
     }
 
     #[test]

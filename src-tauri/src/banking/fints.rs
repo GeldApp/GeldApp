@@ -67,7 +67,6 @@ pub struct FinTsConnector {
     bank_id: BankId,
     endpoint: String,
     blz: fints::Blz,
-    bic: fints::Bic,
     user_id: fints::UserId,
     pin: Zeroizing<String>,
     product_id: fints::ProductId,
@@ -102,12 +101,10 @@ impl FinTsConnector {
             return Err(ConnectorError::RequestFailure);
         }
         let canonical_blz = bank.blz.as_str().to_owned();
-        let bic = bank.bic;
         Ok(Self {
             bank_id: BankId(format!("fints:{canonical_blz}")),
             endpoint: bank.url.as_str().to_owned(),
             blz: bank.blz,
-            bic,
             user_id: fints::UserId::new(user_id),
             pin: Zeroizing::new(pin.into()),
             product_id: fints::ProductId::new(product_id),
@@ -127,6 +124,7 @@ impl FinTsConnector {
         .map_err(map_fints_error)?;
         let (synced, sync_response) = new.sync().await.map_err(map_fints_error)?;
         if sync_response.needs_tan() {
+            let _ = synced.end().await;
             return Err(ConnectorError::AuthenticationFailure);
         }
         let (params, system_id) = synced.end().await.map_err(map_fints_error)?;
@@ -144,6 +142,7 @@ impl FinTsConnector {
         .with_system_id(&system_id);
         let (open, init_response) = new.init_no_tan().await.map_err(map_fints_error)?;
         if init_response.needs_tan() {
+            let _ = open.end().await;
             return Err(ConnectorError::AuthenticationFailure);
         }
         Ok((open, init_response))
@@ -175,42 +174,43 @@ impl BankConnector for FinTsConnector {
     async fn discover_accounts(&self) -> Result<Vec<BankAccount>, ConnectorError> {
         run_fints_operation(async {
             let (open, _) = self.open_dialog().await?;
-            // fints-rs exposes account discovery as typed HIUPD records collected
-            // into BankParams during dialog initialization. Use the registry BIC:
-            // upstream scans HIUPD fields heuristically and can mistake customer
-            // data for a BIC.
+            // HIUPD contains each account's bank code. Prefer that validated BLZ,
+            // with the German IBAN BLZ as fallback, over the login bank's BIC.
             let discovered = open.bank_params().accounts_from_upd.clone();
-            let mut result = Vec::with_capacity(discovered.len());
-            let mut cached = HashMap::with_capacity(discovered.len());
+            let operation = (|| -> Result<_, ConnectorError> {
+                let mut result = Vec::with_capacity(discovered.len());
+                let mut cached = HashMap::with_capacity(discovered.len());
 
-            for source in discovered {
-                let iban = source.iban.as_str();
-                let bic = self.bic.as_str();
-                let currency = source.currency.as_ref().map(|value| value.as_str());
-                if iban.is_empty() || bic.is_empty() || currency != Some("EUR") {
-                    return Err(ConnectorError::OtherFailure);
+                for source in discovered {
+                    let iban = source.iban.as_str();
+                    let bic = account_bic(source.blz.as_str(), iban)
+                        .ok_or(ConnectorError::OtherFailure)?;
+                    let currency = source.currency.as_ref().map(|value| value.as_str());
+                    if iban.is_empty() || currency != Some("EUR") {
+                        return Err(ConnectorError::OtherFailure);
+                    }
+                    let account = Account::new(iban, bic).map_err(map_fints_error)?;
+                    let id = account_id(&self.bank_id, iban);
+                    let display_name = source
+                        .product_name
+                        .filter(|name| !name.trim().is_empty())
+                        .or(source.owner.filter(|name| !name.trim().is_empty()))
+                        .unwrap_or_else(|| "FinTS account".to_owned());
+                    if cached
+                        .insert(id.clone(), CachedAccount { account })
+                        .is_some()
+                    {
+                        return Err(ConnectorError::OtherFailure);
+                    }
+                    result.push(BankAccount {
+                        id,
+                        name: display_name,
+                        currency: CurrencyCode("EUR".to_owned()),
+                    });
                 }
-                let account = Account::new(iban, bic).map_err(map_fints_error)?;
-                let id = account_id(&self.bank_id, iban);
-                let display_name = source
-                    .product_name
-                    .filter(|name| !name.trim().is_empty())
-                    .or(source.owner.filter(|name| !name.trim().is_empty()))
-                    .unwrap_or_else(|| "FinTS account".to_owned());
-                if cached
-                    .insert(id.clone(), CachedAccount { account })
-                    .is_some()
-                {
-                    return Err(ConnectorError::OtherFailure);
-                }
-                result.push(BankAccount {
-                    id,
-                    name: display_name,
-                    currency: CurrencyCode("EUR".to_owned()),
-                });
-            }
-
-            finish_dialog(Ok(()), open).await?;
+                Ok((result, cached))
+            })();
+            let (result, cached) = finish_dialog(operation, open).await?;
             *self
                 .accounts
                 .lock()
@@ -370,7 +370,8 @@ fn parse_booked_transactions(
         cleaned.push_str("\r\n");
     }
     let entry_dates = mt940_entry_dates(&cleaned)?;
-    let statements = mt940::parse_mt940(&cleaned).map_err(|_| ConnectorError::OtherFailure)?;
+    let parser_input = mt940_parser_input(&cleaned)?;
+    let statements = mt940::parse_mt940(&parser_input).map_err(|_| ConnectorError::OtherFailure)?;
     let mut entry_dates = entry_dates.into_iter();
     let mut transactions = Vec::new();
     let mut ids = HashSet::new();
@@ -456,9 +457,59 @@ fn mt940_entry_dates(text: &str) -> Result<Vec<Option<NaiveDate>>, ConnectorErro
         } else {
             None
         };
+        if let Some((_, reference)) = field.split_once("//") {
+            let provider_reference = reference
+                .as_bytes()
+                .get(..16)
+                .unwrap_or(reference.as_bytes());
+            if provider_reference.trim_ascii() != provider_reference {
+                return Err(ConnectorError::OtherFailure);
+            }
+        }
         entry_dates.push(entry_date);
     }
     Ok(entry_dates)
+}
+fn mt940_parser_input(text: &str) -> Result<String, ConnectorError> {
+    let mut parser_input = String::with_capacity(text.len());
+    for line in text.lines() {
+        if let Some(field) = line.strip_prefix(":61:") {
+            let bytes = field.as_bytes();
+            if bytes.len() < 6 || !bytes[..6].iter().all(u8::is_ascii_digit) {
+                return Err(ConnectorError::OtherFailure);
+            }
+            parser_input.push_str(":61:");
+            parser_input.push_str(&field[..6]);
+            if bytes
+                .get(6..10)
+                .is_some_and(|date| date.iter().all(u8::is_ascii_digit))
+            {
+                parser_input.push_str(&field[2..6]);
+                parser_input.push_str(&field[10..]);
+            } else {
+                parser_input.push_str(&field[6..]);
+            }
+        } else {
+            parser_input.push_str(line);
+        }
+        parser_input.push_str("\r\n");
+    }
+    Ok(parser_input)
+}
+
+fn account_bic(account_blz: &str, iban: &str) -> Option<&'static str> {
+    if account_blz.len() == 8 && account_blz.bytes().all(|byte| byte.is_ascii_digit()) {
+        if let Some(bic) = fints::banks::bic_by_blz(account_blz) {
+            return Some(bic);
+        }
+    }
+    if iban.starts_with("DE")
+        && iban.len() >= 12
+        && iban.as_bytes()[4..12].iter().all(u8::is_ascii_digit)
+    {
+        return fints::banks::bic_by_blz(&iban[4..12]);
+    }
+    None
 }
 
 fn parse_mt940_short_date(bytes: &[u8]) -> Result<NaiveDate, ConnectorError> {
@@ -521,10 +572,14 @@ async fn finish_dialog<T>(
     operation: Result<T, ConnectorError>,
     dialog: Dialog<fints::Open>,
 ) -> Result<T, ConnectorError> {
+    let end_result = dialog.end().await.map_err(map_fints_error);
     match operation {
-        Err(error) => Err(error),
+        Err(error) => {
+            let _ = end_result;
+            Err(error)
+        }
         Ok(value) => {
-            dialog.end().await.map_err(map_fints_error)?;
+            end_result?;
             Ok(value)
         }
     }
@@ -758,6 +813,56 @@ mod fints_rs_adapter_tests {
     }
 
     #[test]
+    fn february_29_entry_date_is_parsed_without_upstream_panic() {
+        let mt940 = b":20:3996-11-11111111\r\n\
+:25:DABADKKK/111111-11111111\r\n\
+:28C:00001/001\r\n\
+:60F:C241230EUR100,00\r\n\
+:61:2412310229D1,00NMSCREF//LEAP\r\n\
+:62F:C241231EUR99,00\r\n";
+        let result = parse_booked_transactions(&test_account_id(), mt940).unwrap();
+        assert_eq!(
+            result[0].booked_on,
+            NaiveDate::from_ymd_opt(2024, 2, 29).unwrap()
+        );
+    }
+
+    #[test]
+    fn rejects_provider_references_that_would_be_trimmed() {
+        let mt940 = b":20:3996-11-11111111\r\n\
+:25:DABADKKK/111111-11111111\r\n\
+:28C:00001/001\r\n\
+:60F:C240929EUR100,00\r\n\
+:61:240930D1,00NMSCREFERENCE//BANKREF \r\n\
+:62F:C240930EUR99,00\r\n";
+        assert_eq!(
+            parse_booked_transactions(&test_account_id(), mt940),
+            Err(ConnectorError::OtherFailure)
+        );
+    }
+
+    #[test]
+    fn account_bic_uses_validated_account_bank_code() {
+        let login_bank = fints::bank_by_blz("10010010").unwrap();
+        let account_bank = fints::bank_by_blz("12030000").unwrap();
+        assert_ne!(login_bank.bic.as_str(), account_bank.bic.as_str());
+        let iban_with_login_bank = "DE00100100100000000000";
+        assert_eq!(
+            account_bic("12030000", iban_with_login_bank),
+            Some(account_bank.bic.as_str())
+        );
+        assert_eq!(
+            account_bic("", iban_with_login_bank),
+            Some(login_bank.bic.as_str())
+        );
+        assert_eq!(
+            account_bic("99999999", iban_with_login_bank),
+            Some(login_bank.bic.as_str())
+        );
+        assert_eq!(account_bic("", "GB29NWBK60161331926819"), None);
+    }
+
+    #[test]
     fn rejects_lossy_reference_characters() {
         let mt940 = b":20:3996-11-11111111\r\n\
 :25:DABADKKK/111111-11111111\r\n\
@@ -784,10 +889,6 @@ mod fints_rs_adapter_tests {
             FinTsConnector::new("10010010", "user", "pin", " "),
             Err(ConnectorError::RequestFailure)
         ));
-        assert_eq!(
-            first.bic.as_str(),
-            fints::bank_by_blz("10010010").unwrap().bic.as_str()
-        );
         assert!(first.capabilities().account_discovery);
         assert!(first.capabilities().booked_balance);
         assert!(first.capabilities().transaction_history);
