@@ -47,6 +47,13 @@ fn test_bank_by_blz_postbank() {
     assert_eq!(bank.blz.as_str(), "10010010");
 }
 
+#[test]
+fn test_blz_lookup_after_unsorted_table_entry() {
+    let bank = bank_by_blz("70011400").expect("BLZ 70011400 must be in the registry");
+    assert_eq!(bank.bic.as_str(), "BFWODE71XXX");
+    assert_eq!(fints::banks::bic_by_blz("70011400"), Some("BFWODE71XXX"));
+}
+
 // ─── Missing lookups ─────────────────────────────────────────────────────────
 
 #[test]

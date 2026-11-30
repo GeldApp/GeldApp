@@ -362,24 +362,41 @@ pub struct Mt940ExtractedData {
 
 /// Parse HIKAZ (statement response) — extracts the raw MT940 binary data.
 /// Returns booked and pending transaction data separately from all HIKAZ segments.
-pub(crate) fn extract_mt940_data(segments: &[RawSegment]) -> Mt940ExtractedData {
+pub(crate) fn extract_mt940_data(
+    segments: &[RawSegment],
+) -> crate::error::Result<Mt940ExtractedData> {
     let mut booked = Vec::new();
     let mut pending = Vec::new();
 
     for seg in segments {
-        if seg.segment_type() == "HIKAZ" {
-            // DEG 1 = booked transactions (binary MT940)
-            if let Some(data) = read_binary(seg, 1, 0) {
-                booked.extend_from_slice(&data);
+        if seg.segment_type() != "HIKAZ" {
+            continue;
+        }
+        // DEG 1 is mandatory even when the bank explicitly reports no data.
+        let booked_deg = seg.deg(1);
+        if seg.deg_count() <= 1 {
+            return Err(crate::error::FinTSError::Parse(
+                "HIKAZ response is missing booked transaction data".into(),
+            ));
+        }
+        match booked_deg.get(0) {
+            crate::parser::DataElement::Binary(data) => booked.extend_from_slice(data),
+            crate::parser::DataElement::Empty => {}
+            crate::parser::DataElement::Text(_) => {
+                return Err(crate::error::FinTSError::Parse(
+                    "HIKAZ booked transaction data is not binary".into(),
+                ));
             }
-            // DEG 2 = pending transactions (optional, also MT940 binary)
+        }
+        // DEG 2 = pending transactions (optional, also MT940 binary)
+        if seg.deg_count() > 2 {
             if let Some(data) = read_binary(seg, 2, 0) {
                 pending.extend_from_slice(&data);
             }
         }
     }
 
-    Mt940ExtractedData { booked, pending }
+    Ok(Mt940ExtractedData { booked, pending })
 }
 
 /// Parse HIWPD (securities depot response) — extracts holdings.
@@ -966,5 +983,21 @@ mod tests {
 
         assert_eq!(find_highest_segment_version(&segments, "HIWPDS", 7), 6);
         assert_eq!(find_highest_segment_version(&segments, "HIWPDS", 5), 1);
+    }
+    #[test]
+    fn hikaz_requires_booked_data_field_and_binary_type() {
+        for segment in ["HIKAZ:7:7'", "HIKAZ:7:7+transactions'"] {
+            assert!(extract_mt940_data(&[parse_segment(segment)]).is_err());
+        }
+    }
+
+    #[test]
+    fn hikaz_preserves_explicit_empty_and_binary_booked_data() {
+        let empty = parse_segment("HIKAZ:7:7+'");
+        assert!(extract_mt940_data(&[empty]).unwrap().booked.is_empty());
+
+        let booked = parse_segment("HIKAZ:7:7+@3@abc'");
+        assert_eq!(extract_mt940_data(&[booked]).unwrap().booked, b"abc");
+        assert!(extract_mt940_data(&[]).unwrap().booked.is_empty());
     }
 }
