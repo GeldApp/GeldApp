@@ -2,6 +2,15 @@ import { useState, type FormEvent } from 'react';
 import { MAX_BACKUP_BYTES, MAX_LEDGER_BYTES, utf8ByteLength, validateLedger, type Ledger } from './domain';
 import { decryptRecoveryBackup, download, encryptRecoveryBackup, saveLedger } from './storage';
 
+export function BrowserRecovery({raw}:{raw:string}) {
+ return <main className="vault-screen"><section className="vault-card">
+  <h1>Your browser data needs recovery.</h1>
+  <p>The saved browser ledger cannot be opened under the current limits or validation rules. It has been left untouched, and normal editing is disabled to prevent data loss.</p>
+  <p>Download the original data before making any changes. This JSON is unencrypted and may contain financial data; store and delete it securely. Browser preview storage is also unencrypted.</p>
+  <button type="button" className="button secondary full-width" onClick={()=>download('GeldApp-recovery.json',raw)}>Download unencrypted JSON</button>
+ </section></main>;
+}
+
 export function Recovery({raw,onRestored,onLock}:{raw:string;onRestored:(ledger:Ledger)=>void;onLock:()=>Promise<void>}) {
  const [error,setError]=useState(''); const [message,setMessage]=useState(''); const [busy,setBusy]=useState(false);
  async function backup(event:FormEvent<HTMLFormElement>) {

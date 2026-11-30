@@ -22,11 +22,14 @@ export function serializeLedger(ledger:Ledger) {
 export async function loadLedger():Promise<Ledger|null> {
   const native=isTauri();
   const raw = native ? await invoke<string|null>('load_ledger') : localStorage.getItem(key);
-  if(!raw) return null;
-  if(utf8ByteLength(raw) > MAX_LEDGER_BYTES) throw new Error('Stored ledger exceeds 30 MB.');
+  if(raw===null) return null;
+  if(utf8ByteLength(raw) > MAX_LEDGER_BYTES) {
+    if(!native) throw new LedgerRecoveryRequired(raw);
+    throw new Error('Stored ledger exceeds 30 MB.');
+  }
   const parsed=JSON.parse(raw);
   try { return validateLedger(parsed); }
-  catch(e) { if(native) throw new LedgerRecoveryRequired(raw); throw e; }
+  catch { throw new LedgerRecoveryRequired(raw); }
 }
 export async function saveLedger(ledger:Ledger) {
   const data=serializeLedger(ledger);

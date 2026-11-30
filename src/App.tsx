@@ -4,7 +4,7 @@ import { categories, MAX_BACKUP_BYTES, MAX_CSV_BYTES, money, parseMoney, parseCs
 import { demoLedger } from './demo';
 import { getVaultStatus, loadLedger, saveLedger, serializeLedger, LedgerRecoveryRequired, download, encryptBackup, decryptBackup, lockVault, setVaultBiometric, type VaultStatus } from './storage';
 import { VaultGate } from './Vault';
-import { Recovery } from './Recovery';
+import { BrowserRecovery, Recovery } from './Recovery';
 import { defaultDataProtectionGroupDeclared } from './biometric-status';
 import { lockWithStatus } from './session';
 import { getVersion } from '@tauri-apps/api/app';
@@ -52,7 +52,7 @@ export default function App() {
  const tx=useMemo(()=>ledger?.transactions.filter(t=>(accountFilter==='all'||t.accountId===accountFilter)&&(categoryFilter==='all'||t.category===categoryFilter)&&t.date.startsWith(month)&&`${t.merchant} ${t.note} ${t.category}`.toLowerCase().includes(query.toLowerCase())).sort((a,b)=>b.date.localeCompare(a.date)) || [],[ledger,query,accountFilter,categoryFilter,month]);
  if(loadError)return <div className="loading"><LockKeyhole/><h1>Your data needs attention.</h1><p>GeldApp could not read the saved ledger. It has been left untouched.</p><code>{loadError}</code></div>;
  if(!vaultStatus)return <div className="loading"><img className="brand-symbol" src="/geldapp-mark.svg" alt=""/><p>Making room for clarity…</p></div>;
- if(recoveryRaw!==null)return <Recovery raw={recoveryRaw} onRestored={data=>{skipNextSave.current=true;setLedger(data);setRecoveryRaw(null);}} onLock={async()=>{await lockVault();setRecoveryRaw(null);setVaultStatus(await getVaultStatus());}}/>;
+ if(recoveryRaw!==null)return vaultStatus.browser_preview?<BrowserRecovery raw={recoveryRaw}/>:<Recovery raw={recoveryRaw} onRestored={data=>{skipNextSave.current=true;setLedger(data);setRecoveryRaw(null);}} onLock={async()=>{await lockVault();setRecoveryRaw(null);setVaultStatus(await getVaultStatus());}}/>;
  if(!vaultStatus.browser_preview&&!vaultStatus.unlocked)return <VaultGate status={vaultStatus} onUnlocked={completeUnlock}/>;
  if(!ledger)return <div className="loading"><img className="brand-symbol" src="/geldapp-mark.svg" alt=""/><p>Making room for clarity…</p></div>;
  const monthTx=ledger.transactions.filter(t=>t.date.startsWith(month));
