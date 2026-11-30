@@ -206,6 +206,8 @@ pub enum ResponseCodeKind {
     DataElementMissing,
     /// 9340 — PIN wrong.
     PinWrong,
+    /// 9910 — PIN invalid.
+    PinInvalid,
     /// 9800 — Dialog aborted.
     DialogAborted,
     /// 9942 — Account/user locked.
@@ -251,6 +253,7 @@ impl ResponseCodeKind {
             "9110" => Self::UnexpectedInSync,
             "9160" => Self::DataElementMissing,
             "9340" => Self::PinWrong,
+            "9910" => Self::PinInvalid,
             "9800" => Self::DialogAborted,
             "9942" => Self::AccountLocked,
             _ if code.starts_with('0') => Self::OtherSuccess(code.to_string()),
@@ -294,6 +297,7 @@ impl ResponseCodeKind {
                 | Self::UnexpectedInSync
                 | Self::DataElementMissing
                 | Self::PinWrong
+                | Self::PinInvalid
                 | Self::DialogAborted
                 | Self::AccountLocked
                 | Self::OtherError(_)
@@ -488,6 +492,7 @@ impl ResponseCode {
             ResponseCodeKind::UnexpectedInSync => "9110",
             ResponseCodeKind::DataElementMissing => "9160",
             ResponseCodeKind::PinWrong => "9340",
+            ResponseCodeKind::PinInvalid => "9910",
             ResponseCodeKind::DialogAborted => "9800",
             ResponseCodeKind::AccountLocked => "9942",
             ResponseCodeKind::OtherSuccess(c)

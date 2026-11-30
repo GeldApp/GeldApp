@@ -281,7 +281,11 @@ pub(crate) fn parse_hisal(seg: &RawSegment) -> Option<AccountBalance> {
     let date_str = bal_deg.get_str(3);
 
     let amount = Decimal::from_str(&amount_str).ok()?;
-    let final_amount = if dc_indicator == "D" { -amount } else { amount };
+    let final_amount = match dc_indicator.as_str() {
+        "D" => -amount,
+        "C" => amount,
+        _ => return None,
+    };
 
     let date = if date_str.len() == 8 {
         NaiveDate::parse_from_str(&date_str, "%Y%m%d").ok()
@@ -295,25 +299,35 @@ pub(crate) fn parse_hisal(seg: &RawSegment) -> Option<AccountBalance> {
     } else {
         currency
     };
+    if final_currency.is_empty() {
+        return None;
+    }
 
     // Pending balance (DEG 5) — same format as booked balance
     let (pending_amount, pending_date) = {
         let pend_deg = seg.deg(balance_deg_idx + 1);
-        if pend_deg.len() >= 2 {
+        if pend_deg.is_empty() {
+            (None, None)
+        } else {
             let pdc = pend_deg.get_str(0);
             let pamt_str = pend_deg.get_str(1).replace(',', ".");
+            let pcurrency = pend_deg.get_str(2);
+            if pcurrency.is_empty() || pcurrency != final_currency {
+                return None;
+            }
+            let amount = Decimal::from_str(&pamt_str).ok()?;
+            let pamt = match pdc.as_str() {
+                "D" => -amount,
+                "C" => amount,
+                _ => return None,
+            };
             let pdate_str = pend_deg.get_str(3);
-            let pamt = Decimal::from_str(&pamt_str)
-                .ok()
-                .map(|a| if pdc == "D" { -a } else { a });
             let pdate = if pdate_str.len() == 8 {
                 NaiveDate::parse_from_str(&pdate_str, "%Y%m%d").ok()
             } else {
                 None
             };
-            (pamt, pdate)
-        } else {
-            (None, None)
+            (Some(pamt), pdate)
         }
     };
 
@@ -342,11 +356,7 @@ pub(crate) fn parse_hisal(seg: &RawSegment) -> Option<AccountBalance> {
     Some(AccountBalance {
         amount: final_amount,
         date: date.unwrap_or_else(|| chrono::Utc::now().date_naive()),
-        currency: Currency::new(if final_currency.is_empty() {
-            "EUR"
-        } else {
-            &final_currency
-        }),
+        currency: Currency::new(&final_currency),
         credit_line,
         available,
         pending_amount,
@@ -374,7 +384,7 @@ pub(crate) fn extract_mt940_data(
         }
         // DEG 1 is mandatory even when the bank explicitly reports no data.
         let booked_deg = seg.deg(1);
-        if seg.deg_count() <= 1 {
+        if seg.deg_count() <= 1 || booked_deg.len() != 1 {
             return Err(crate::error::FinTSError::Parse(
                 "HIKAZ response is missing booked transaction data".into(),
             ));
@@ -986,7 +996,7 @@ mod tests {
     }
     #[test]
     fn hikaz_requires_booked_data_field_and_binary_type() {
-        for segment in ["HIKAZ:7:7'", "HIKAZ:7:7+transactions'"] {
+        for segment in ["HIKAZ:7:7'", "HIKAZ:7:7+transactions'", "HIKAZ:7:7+:transactions'", "HIKAZ:7:7+@3@abc:extra'"] {
             assert!(extract_mt940_data(&[parse_segment(segment)]).is_err());
         }
     }
@@ -999,5 +1009,22 @@ mod tests {
         let booked = parse_segment("HIKAZ:7:7+@3@abc'");
         assert_eq!(extract_mt940_data(&[booked]).unwrap().booked, b"abc");
         assert!(extract_mt940_data(&[]).unwrap().booked.is_empty());
+    }
+
+    #[test]
+    fn hisal_rejects_unknown_signs_and_missing_currency() {
+        for segment in [
+            "HISAL:1:7+account+name++X:12,00:EUR:20260315'",
+            "HISAL:1:7+account+name++C:12,00::20260315'",
+            "HISAL:1:7+account+name++C:12,00:EUR:20260315+X:1,00:EUR:20260315'",
+            "HISAL:1:7+account+name++C:12,00:EUR:20260315+C:1,00::20260315'",
+        ] {
+            assert!(parse_hisal(&parse_segment(segment)).is_none(), "{segment}");
+        }
+        let balance = parse_hisal(&parse_segment(
+            "HISAL:1:7+account+name++D:12,00:EUR:20260315'",
+        )).unwrap();
+        assert_eq!(balance.amount, Decimal::new(-1200, 2));
+        assert_eq!(balance.currency.as_str(), "EUR");
     }
 }

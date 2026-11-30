@@ -268,15 +268,11 @@ impl Response {
     /// Check for fatal errors. Returns `Ok(())` if no errors.
     pub fn check_errors(&self) -> Result<()> {
         if let Some(code) = self.all_codes().find(|code| {
-            matches!(
-                code.kind,
-                ResponseCodeKind::PinWrong | ResponseCodeKind::AccountLocked
-            )
+            matches!(code.kind, ResponseCodeKind::PinWrong | ResponseCodeKind::PinInvalid | ResponseCodeKind::AccountLocked)
         }) {
             return Err(match code.kind {
-                ResponseCodeKind::PinWrong => FinTSError::PinWrong,
                 ResponseCodeKind::AccountLocked => FinTSError::AccountLocked,
-                _ => unreachable!(),
+                _ => FinTSError::PinWrong,
             });
         }
         for code in self.all_codes() {
@@ -506,6 +502,7 @@ pub struct Dialog<S: std::fmt::Debug> {
     product_id: ProductId,
     dialog_id: DialogId,
     message_number: u16,
+    deadline: Option<tokio::time::Instant>,
     pub params: BankParams,
     _state: PhantomData<S>,
 }
@@ -565,7 +562,7 @@ impl<S: std::fmt::Debug> Dialog<S> {
 
         let request_dialog_id = self.dialog_id.clone();
         self.message_number += 1;
-        let response_bytes = self.connection.send(&msg_bytes).await?;
+        let response_bytes = self.send_message(&msg_bytes).await?;
         parse_response(&response_bytes, self.message_number - 1, &request_dialog_id)
     }
 
@@ -579,8 +576,21 @@ impl<S: std::fmt::Debug> Dialog<S> {
         )?;
         let request_dialog_id = self.dialog_id.clone();
         self.message_number += 1;
-        let response_bytes = self.connection.send(&msg_bytes).await?;
+        let response_bytes = self.send_message(&msg_bytes).await?;
         parse_response(&response_bytes, self.message_number - 1, &request_dialog_id)
+    }
+
+    async fn send_message(&self, msg_bytes: &[u8]) -> Result<Vec<u8>> {
+        match self.deadline {
+            Some(deadline) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(FinTSError::Timeout);
+                }
+                tokio::time::timeout_at(deadline, self.connection.send(msg_bytes))
+                    .await.map_err(|_| FinTSError::Timeout)?
+            }
+            None => self.connection.send(msg_bytes).await,
+        }
     }
 
     async fn send_end(&mut self) -> Result<()> {
@@ -616,6 +626,7 @@ impl<S: std::fmt::Debug> Dialog<S> {
             connection: self.connection, blz: self.blz, user_id: self.user_id,
             pin: self.pin, system_id: self.system_id, product_id: self.product_id,
             dialog_id: self.dialog_id, message_number: self.message_number,
+            deadline: self.deadline,
             params: self.params, _state: PhantomData,
         }
     }
@@ -631,12 +642,19 @@ impl Dialog<New> {
             pin: pin.clone(), system_id: SystemId::unassigned(),
             product_id: product_id.clone(),
             dialog_id: DialogId::unassigned(), message_number: 1,
+            deadline: None,
             params: BankParams::new(), _state: PhantomData,
         })
     }
 
     pub fn with_system_id(mut self, system_id: &SystemId) -> Self {
         self.system_id = system_id.clone(); self
+    }
+
+    /// Limit network requests without interrupting bounded dialog cleanup.
+    pub fn with_deadline(mut self, deadline: tokio::time::Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
     }
 
     pub fn with_params(mut self, params: &BankParams) -> Self {
@@ -664,7 +682,6 @@ impl Dialog<New> {
         let response = self.send_segments(&segments).await?;
         self.extract_dialog_id(&response);
         self.params.ingest_response(&response, &mut self.system_id);
-        self.params.select_security_function();
 
         // Check for fatal errors (sync dialog should not require TAN)
         if !response.needs_tan() {
@@ -704,19 +721,13 @@ impl Dialog<New> {
         self.extract_dialog_id(&response);
         self.params.ingest_response(&response, &mut self.system_id);
 
-        let allowed = response.allowed_security_functions();
-        if !allowed.is_empty() {
-            self.params.allowed_security_functions = allowed;
-            if !self
-                .params
-                .allowed_security_functions
-                .contains(&self.params.selected_security_function)
-            {
-                let _ = self.send_end().await;
-                return Err(FinTSError::Parse(
-                    "Bank no longer allows the active security function".into(),
-                ));
-            }
+        if response.all_codes().any(|code| matches!(code.kind, ResponseCodeKind::AllowedSecurityFunctions(_)))
+            && !response.allowed_security_functions().contains(&self.params.selected_security_function)
+        {
+            let _ = self.send_end().await;
+            return Err(FinTSError::Parse(
+                "Bank no longer allows the active security function".into(),
+            ));
         }
 
         for c in response.all_codes() {
@@ -764,6 +775,14 @@ impl Dialog<New> {
         let response = self.send_segments(&segments).await?;
         self.extract_dialog_id(&response);
         self.params.ingest_response(&response, &mut self.system_id);
+        if response.all_codes().any(|code| matches!(code.kind, ResponseCodeKind::AllowedSecurityFunctions(_)))
+            && !response.allowed_security_functions().contains(&self.params.selected_security_function)
+        {
+            let _ = self.send_end().await;
+            return Err(FinTSError::Parse(
+                "Bank no longer allows the active security function".into(),
+            ));
+        }
         if response.needs_tan() {
             let _ = self.send_end().await;
             return Err(FinTSError::TanRequired);
@@ -782,6 +801,7 @@ impl Dialog<Synced> {
     /// End the sync dialog. Returns bank params and system_id for use in normal dialogs.
     pub async fn end(mut self) -> Result<(BankParams, SystemId)> {
         self.send_end().await.ok();
+        self.params.select_security_function();
         Ok((self.params, self.system_id))
     }
 }
@@ -1145,13 +1165,19 @@ fn parse_response(
     expected_msg_num: u16,
     request_dialog_id: &DialogId,
 ) -> Result<Response> {
+    if data.iter().rev().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'\'') {
+        return Err(FinTSError::Parse("Unterminated FinTS response envelope".into()));
+    }
     let outer_segments = parser::parse_message(data)?;
-    let has_segment = |segment_type| {
-        outer_segments
-            .iter()
-            .any(|segment| segment.segment_type() == segment_type)
+    let count = |segment_type| {
+        outer_segments.iter().filter(|segment| segment.segment_type() == segment_type).count()
     };
-    if !has_segment("HNHBK") || !has_segment("HNVSK") || !has_segment("HNHBS") {
+    if outer_segments.first().map(|s| s.segment_type()) != Some("HNHBK")
+        || outer_segments.last().map(|s| s.segment_type()) != Some("HNHBS")
+        || count("HNHBK") != 1 || count("HNHBS") != 1
+        || count("HNVSK") > 1 || count("HNVSD") > 1
+        || (count("HNVSD") == 1 && count("HNVSK") != 1)
+    {
         return Err(FinTSError::Parse(
             "Incomplete FinTS response envelope".into(),
         ));
@@ -1180,8 +1206,8 @@ fn parse_response(
             "FinTS response dialog does not match the request".into(),
         ));
     }
-    let wrapped = has_segment("HNVSD");
-    if !wrapped && !has_segment("HIRMG") {
+    let wrapped = count("HNVSD") == 1;
+    if !wrapped && count("HIRMG") == 0 {
         return Err(FinTSError::Parse(
             "Incomplete FinTS response envelope".into(),
         ));
@@ -1198,6 +1224,11 @@ fn parse_response(
             let inner = parser::parse_inner_segments(binary)?;
             if inner.is_empty() {
                 return Err(FinTSError::Parse("Empty FinTS response payload".into()));
+            }
+            if inner.iter().any(|segment| matches!(
+                segment.segment_type(), "HNHBK" | "HNHBS" | "HNVSK" | "HNVSD"
+            )) {
+                return Err(FinTSError::Parse("Nested FinTS response envelope".into()));
             }
             all_segments.extend(inner);
         } else {
@@ -1398,15 +1429,30 @@ mod envelope_tests {
 
     #[test]
     fn allows_only_well_framed_unwrapped_negative_replies() {
-        for code in ["9800", "9942"] {
+        for code in ["9800", "9942", "9910"] {
             let wire = format!(
-                "HNHBK:1:3+0+300+0+1'HNVSK:2:3+...''HIRMG:3:2+{code}::Rejected''HNHBS:4:1+1'"
+                "HNHBK:1:3+0+300+0+1'HIRMG:3:2+{code}::Rejected'HNHBS:4:1+1'"
             );
             let response = parse(wire.as_bytes()).unwrap();
             assert_eq!(response.global_codes[0].code(), code);
+            if code == "9910" {
+                assert!(matches!(response.check_errors(), Err(FinTSError::PinWrong)));
+            }
         }
-        let success = b"HNHBK:1:3+0+300+0+1'HNVSK:2:3+...''HIRMG:3:2+0020::OK''HNHBS:4:1+1'";
+        let success = b"HNHBK:1:3+0+300+0+1'HIRMG:3:2+0020::OK'HNHBS:4:1+1'";
         assert!(parse(success).is_err());
+    }
+
+    #[test]
+    fn rejects_multiple_and_nested_envelopes() {
+        let one = response_with_payload(b"HIRMG:4:2+0020::OK'");
+        let mut concatenated = one.clone();
+        concatenated.extend_from_slice(&one);
+        assert!(parse(&concatenated).is_err());
+        let duplicate = b"HNHBK:1:3+0+300+0+1'HNVSK:2:3+...\
+'HNVSD:3:1+@1@x'HNVSD:4:1+@1@x'HNHBS:5:1+1'";
+        assert!(parse(duplicate).is_err());
+        assert!(parse(&response_with_payload(b"HNHBK:1:3+0+300+0+1'HIRMG:4:2+0020::OK'")).is_err());
     }
 
     #[test]
@@ -1422,6 +1468,7 @@ mod envelope_tests {
         ));
     }
 }
+#[cfg(test)]
 mod pending_tan_tests {
     use super::*;
 
@@ -1492,5 +1539,121 @@ mod explicit_version_tests {
 
         params.bpd_segments = parser::parse_message(b"HISALS:1:7'").unwrap();
         assert_eq!(params.explicitly_supported_version("HISALS", 7), Some(7));
+    }
+}
+
+#[cfg(test)]
+mod dialog_wire_tests {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn bank(
+        first_payload: &'static [u8],
+        cleanup_delay: std::time::Duration,
+    ) -> (String, tokio::task::JoinHandle<Vec<Vec<u8>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for number in 1..=2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let (body_start, length) = loop {
+                    let mut buf = [0; 4096];
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert_ne!(n, 0);
+                    request.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let header = String::from_utf8_lossy(&request[..pos]);
+                        let length = header.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        }).unwrap();
+                        break (pos + 4, length);
+                    }
+                };
+                while request.len() < body_start + length {
+                    let mut buf = [0; 4096];
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert_ne!(n, 0);
+                    request.extend_from_slice(&buf[..n]);
+                }
+                requests.push(STANDARD.decode(&request[body_start..body_start + length]).unwrap());
+                if number == 2 {
+                    tokio::time::sleep(cleanup_delay).await;
+                }
+                let payload = if number == 1 { first_payload } else { b"HIRMG:4:2+0010::OK'" };
+                let mut wire = format!(
+                    "HNHBK:1:3+0+300+dialog+{number}'HNVSK:998:3+placeholder'HNVSD:999:1+@{}@",
+                    payload.len()
+                ).into_bytes();
+                wire.extend_from_slice(payload);
+                wire.extend_from_slice(format!("'HNHBS:5:1+{number}'").as_bytes());
+                let body = STANDARD.encode(wire);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(body.as_bytes()).await;
+            }
+            requests
+        });
+        (url, task)
+    }
+
+    fn dialog(url: &str) -> Dialog<New> {
+        Dialog::new(url, &Blz::new("12345678"), &UserId::new("user"),
+            &Pin::new("1234"), &ProductId::new("product")).unwrap()
+    }
+
+    fn signing_function(wire: &[u8]) -> String {
+        let outer = parser::parse_message(wire).unwrap();
+        let payload = outer.iter().find(|s| s.segment_type() == "HNVSD").unwrap();
+        let inner = parser::parse_inner_segments(payload.deg(1).get(0).as_bytes().unwrap()).unwrap();
+        inner.iter().find(|s| s.segment_type() == "HNSHK").unwrap().deg(2).get_str(0)
+    }
+
+    #[tokio::test]
+    async fn synchronization_ends_with_original_signing_function() {
+        let (url, server) = bank(
+            b"HIRMG:4:2+0010::OK'HIRMS:5:2+3920::Allowed:942'HISYN:6:4+system'",
+            std::time::Duration::ZERO,
+        ).await;
+        let (synced, _) = dialog(&url).sync().await.unwrap();
+        let (params, _) = synced.end().await.unwrap();
+        let requests = server.await.unwrap();
+        assert_eq!(signing_function(&requests[0]), "999");
+        assert_eq!(signing_function(&requests[1]), "999");
+        assert_eq!(params.selected_security_function.as_str(), "942");
+    }
+
+    #[tokio::test]
+    async fn pin_only_initialization_rejects_disallowed_active_function() {
+        let (url, server) = bank(
+            b"HIRMG:4:2+0010::OK'HIRMS:5:2+3920::Allowed:942'",
+            std::time::Duration::ZERO,
+        ).await;
+        let result = dialog(&url).init_no_tan().await;
+        assert!(matches!(result, Err(FinTSError::Parse(_))));
+        let requests = server.await.unwrap();
+        assert_eq!(signing_function(&requests[0]), "999");
+        assert_eq!(signing_function(&requests[1]), "999");
+    }
+
+    #[tokio::test]
+    async fn cleanup_does_not_replace_known_pin_error_at_deadline() {
+        let (url, server) = bank(
+            b"HIRMG:4:2+9910::Invalid PIN'",
+            std::time::Duration::from_millis(1200),
+        ).await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        let result = dialog(&url).with_deadline(deadline).sync().await;
+        assert!(matches!(result, Err(FinTSError::PinWrong)));
+        assert!(tokio::time::Instant::now() >= deadline);
+        assert_eq!(server.await.unwrap().len(), 2);
     }
 }

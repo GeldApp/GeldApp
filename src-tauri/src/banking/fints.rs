@@ -42,18 +42,11 @@ async fn without_financial_tracing<F: Future>(future: F) -> F::Output {
     .await
 }
 
-async fn run_fints_operation<T>(
-    operation: impl Future<Output = Result<T, ConnectorError>>,
+async fn run_fints_operation<T, F: Future<Output = Result<T, ConnectorError>>>(
+    operation: impl FnOnce(tokio::time::Instant) -> F,
 ) -> Result<T, ConnectorError> {
-    match tokio::time::timeout(
-        FINTS_OPERATION_TIMEOUT,
-        without_financial_tracing(operation),
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => Err(ConnectorError::Transient(TransientFailure::Timeout)),
-    }
+    let deadline = tokio::time::Instant::now() + FINTS_OPERATION_TIMEOUT;
+    without_financial_tracing(operation(deadline)).await
 }
 
 struct CachedAccount {
@@ -112,7 +105,10 @@ impl FinTsConnector {
         })
     }
 
-    async fn open_dialog(&self) -> Result<(Dialog<fints::Open>, fints::Response), ConnectorError> {
+    async fn open_dialog(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(Dialog<fints::Open>, fints::Response), ConnectorError> {
         let pin = fints::Pin::new(self.pin.to_string());
         let new = Dialog::<New>::new(
             &self.endpoint,
@@ -121,7 +117,8 @@ impl FinTsConnector {
             &pin,
             &self.product_id,
         )
-        .map_err(map_fints_error)?;
+        .map_err(map_fints_error)?
+        .with_deadline(deadline);
         let (synced, sync_response) = new.sync().await.map_err(map_fints_error)?;
         if sync_response.needs_tan() {
             let _ = synced.end().await;
@@ -138,6 +135,7 @@ impl FinTsConnector {
             &self.product_id,
         )
         .map_err(map_fints_error)?
+        .with_deadline(deadline)
         .with_params(&params)
         .with_system_id(&system_id);
         let (open, init_response) = new.init_no_tan().await.map_err(map_fints_error)?;
@@ -172,8 +170,8 @@ impl BankConnector for FinTsConnector {
     }
 
     async fn discover_accounts(&self) -> Result<Vec<BankAccount>, ConnectorError> {
-        run_fints_operation(async {
-            let (open, _) = self.open_dialog().await?;
+        run_fints_operation(|deadline| async move {
+            let (open, _) = self.open_dialog(deadline).await?;
             // HIUPD contains each account's bank code. Prefer that validated BLZ,
             // with the German IBAN BLZ as fallback, over the login bank's BIC.
             let discovered = open.bank_params().accounts_from_upd.clone();
@@ -224,9 +222,9 @@ impl BankConnector for FinTsConnector {
         &self,
         account_id: &AccountId,
     ) -> Result<BookedBalance, ConnectorError> {
-        run_fints_operation(async {
+        run_fints_operation(|deadline| async move {
             let account = self.account(account_id)?;
-            let (mut dialog, _) = self.open_dialog().await?;
+            let (mut dialog, _) = self.open_dialog(deadline).await?;
             let result = if !operation_supports_segment_version(dialog.bank_params(), "HKSAL") {
                 Err(ConnectorError::RequestFailure)
             } else if !operation_is_pin_only(dialog.bank_params(), "HKSAL") {
@@ -256,9 +254,9 @@ impl BankConnector for FinTsConnector {
         account_id: &AccountId,
         range: DateRange,
     ) -> Result<Vec<BankTransaction>, ConnectorError> {
-        run_fints_operation(async {
+        run_fints_operation(|deadline| async move {
             let account = self.account(account_id)?;
-            let (mut dialog, _) = self.open_dialog().await?;
+            let (mut dialog, _) = self.open_dialog(deadline).await?;
             let result = async {
                 if !operation_supports_segment_version(dialog.bank_params(), "HKKAZ") {
                     return Err(ConnectorError::RequestFailure);
@@ -295,7 +293,7 @@ impl BankConnector for FinTsConnector {
                 if !finished {
                     return Err(ConnectorError::OtherFailure);
                 }
-                parse_booked_transactions(account_id, &booked)
+                booked_transactions_in_range(account_id, &booked, range)
             }
             .await;
             finish_dialog(result, dialog).await
@@ -347,6 +345,18 @@ fn append_booked_page(aggregate: &mut Vec<u8>, page: &[u8]) -> Result<(), Connec
     aggregate.reserve(new_len - aggregate.len());
     aggregate.extend_from_slice(page);
     Ok(())
+}
+
+fn booked_transactions_in_range(
+    account_id: &AccountId,
+    data: &[u8],
+    range: DateRange,
+) -> Result<Vec<BankTransaction>, ConnectorError> {
+    let mut transactions = parse_booked_transactions(account_id, data)?;
+    transactions.retain(|transaction| {
+        transaction.booked_on >= range.from && transaction.booked_on <= range.through
+    });
+    Ok(transactions)
 }
 
 fn parse_booked_transactions(
@@ -590,6 +600,7 @@ fn map_fints_error(error: FinTSError) -> ConnectorError {
         FinTSError::Auth(_) | FinTSError::PinWrong | FinTSError::AccountLocked => {
             ConnectorError::AuthenticationFailure
         }
+        FinTSError::Timeout => ConnectorError::Transient(TransientFailure::Timeout),
         FinTSError::Http { status: 429, .. } => ConnectorError::RateLimited,
         FinTSError::Http {
             status: 401 | 403, ..
@@ -678,6 +689,70 @@ mod fints_rs_adapter_tests {
         );
     }
 
+    struct MockServer(std::process::Child);
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn connector_with_mock(pin: &str) -> (FinTsConnector, MockServer) {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("vendor/fints-rs/tests/mock_server.py");
+        let mut child = Command::new("python3")
+            .arg(script)
+            .arg("0")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        let port: u16 = ready
+            .trim()
+            .strip_prefix("READY:")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut connector = FinTsConnector::new("10010010", "test1", pin, "test-product").unwrap();
+        connector.endpoint = format!("http://127.0.0.1:{port}/");
+        (connector, MockServer(child))
+    }
+
+    #[tokio::test]
+    async fn mock_invalid_pin_is_an_authentication_failure() {
+        let (connector, _server) = connector_with_mock("wrong-pin");
+        assert_eq!(
+            connector.discover_accounts().await,
+            Err(ConnectorError::AuthenticationFailure)
+        );
+    }
+
+    #[tokio::test]
+    async fn connector_filters_bank_history_by_inclusive_booking_date() {
+        let (connector, _server) = connector_with_mock("1234");
+        let id = test_account_id();
+        connector.accounts.lock().unwrap().insert(
+            id.clone(),
+            CachedAccount {
+                account: Account::new("DE111234567800000001", "GENODE23X42").unwrap(),
+            },
+        );
+        let date = NaiveDate::from_ymd_opt(2015, 3, 1).unwrap();
+        let rows = connector
+            .transaction_history(&id, DateRange::new(date, date))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.booked_on == date));
+    }
+
     fn test_account_id() -> AccountId {
         OpaqueId("test-account".to_owned())
     }
@@ -717,6 +792,38 @@ mod fints_rs_adapter_tests {
             NaiveDate::from_ymd_opt(2009, 10, 1).unwrap()
         );
         assert_ne!(result[0].id, result[1].id);
+    }
+
+    #[test]
+    fn history_enforces_inclusive_booking_dates() {
+        let mt940 = b":20:REF\r\n\
+:25:12345678/12345678\r\n\
+:28C:1\r\n\
+:60F:C240101EUR100,00\r\n\
+:61:2401010101D1,00NMSCREF//BEFORE\r\n\
+:61:2401010102D1,00NMSCREF//FIRST\r\n\
+:61:2401030103D1,00NMSCREF//LAST\r\n\
+:61:2401040104D1,00NMSCREF//AFTER\r\n\
+:62F:C240104EUR96,00\r\n";
+        let date = |day| NaiveDate::from_ymd_opt(2024, 1, day).unwrap();
+        let selected = booked_transactions_in_range(
+            &test_account_id(),
+            mt940,
+            DateRange::new(date(2), date(3)),
+        )
+        .unwrap();
+        assert_eq!(
+            selected.iter().map(|row| row.booked_on).collect::<Vec<_>>(),
+            vec![date(2), date(3)]
+        );
+        let single = booked_transactions_in_range(
+            &test_account_id(),
+            mt940,
+            DateRange::new(date(2), date(2)),
+        )
+        .unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].booked_on, date(2));
     }
 
     #[test]

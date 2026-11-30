@@ -12,6 +12,9 @@ pub enum FinTSError {
     #[error("Transport error: {0}")]
     Transport(String),
 
+    #[error("FinTS operation timed out")]
+    Timeout,
+
     #[error("HTTP error (status {status}): {message}")]
     Http { status: u16, message: String },
 

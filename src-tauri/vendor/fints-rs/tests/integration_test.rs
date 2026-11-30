@@ -238,12 +238,7 @@ async fn test_wrong_pin() {
     ).unwrap();
 
     let result = dialog.sync().await;
-    assert!(result.is_err(), "sync() should fail with wrong PIN");
-    let err = result.unwrap_err().to_string();
-    assert!(
-        err.contains("PIN") || err.contains("9910") || err.contains("Bank error"),
-        "Error should indicate PIN problem, got: {}", err
-    );
+    assert!(matches!(result, Err(fints::FinTSError::PinWrong)));
 }
 
 #[tokio::test]
