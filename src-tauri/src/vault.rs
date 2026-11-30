@@ -418,6 +418,10 @@ fn validate_ledger(data: &str, enforce_new_limits: bool) -> Result<(), String> {
     if data.len() > MAX_LEDGER {
         return Err("Ledger exceeds 30 MB".into());
     }
+    if enforce_new_limits {
+        serde_json::from_str::<StrictLedgerData>(data)
+            .map_err(|_| "Ledger is not a valid GeldApp ledger".to_string())?;
+    }
     let ledger = Zeroizing::new(
         serde_json::from_str::<LedgerData>(data)
             .map_err(|_| "Ledger is not a valid GeldApp ledger".to_string())?,
@@ -489,6 +493,88 @@ fn validate_ledger(data: &str, enforce_new_limits: bool) -> Result<(), String> {
     }
     Ok(())
 }
+
+// Validate field names without allocating another copy of sensitive values.
+// Authenticated legacy ledgers continue to use the original permissive schema.
+#[allow(dead_code)]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StrictLedgerData {
+    version: serde::de::IgnoredAny,
+    accounts: StrictSequence<StrictAccountData>,
+    transactions: StrictSequence<StrictTransactionData>,
+    budgets: StrictSequence<StrictBudgetData>,
+    drafts: StrictSequence<StrictDraftData>,
+}
+
+struct StrictSequence<T>(std::marker::PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for StrictSequence<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SequenceVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for SequenceVisitor<T> {
+            type Value = StrictSequence<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an array of ledger records")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<T>()?.is_some() {}
+                Ok(StrictSequence(std::marker::PhantomData))
+            }
+        }
+
+        deserializer.deserialize_seq(SequenceVisitor(std::marker::PhantomData))
+    }
+}
+
+macro_rules! strict_record {
+    ($name:ident { $($field:ident),* $(,)? }) => {
+        #[allow(dead_code)]
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct $name {
+            $($field: serde::de::IgnoredAny),*
+        }
+    };
+}
+
+strict_record!(StrictAccountData {
+    id,
+    name,
+    bank,
+    iban,
+    balance,
+    color,
+    kind
+});
+strict_record!(StrictTransactionData {
+    id,
+    account_id,
+    merchant,
+    note,
+    date,
+    amount,
+    category
+});
+strict_record!(StrictBudgetData {
+    id,
+    category,
+    limit
+});
+strict_record!(StrictDraftData {
+    id,
+    account_id,
+    recipient,
+    iban,
+    amount,
+    reference
+});
 
 #[allow(dead_code)]
 #[derive(Deserialize, Zeroize)]
@@ -941,6 +1027,104 @@ mod tests {
     const PASS: &str = "correct horse battery staple";
     const LEDGER: &str =
         r#"{"version":1,"accounts":[],"transactions":[],"budgets":[],"drafts":[]}"#;
+
+    const COMPLETE_LEDGER: &str = r#"{"version":1,"accounts":[{"id":"a","name":"Account","bank":"Bank","iban":"","balance":100,"color":"blue","kind":"Cash"}],"transactions":[{"id":"t","accountId":"a","merchant":"Shop","note":"","date":"2026-01-01","amount":-1,"category":"Groceries"}],"budgets":[{"id":"b","category":"Groceries","limit":100}],"drafts":[{"id":"d","accountId":"a","recipient":"Person","iban":"","amount":1,"reference":""}]}"#;
+
+    #[test]
+    fn new_writes_and_imports_reject_unknown_fields_at_every_level() {
+        let directory = tempfile::tempdir().unwrap();
+        let session = VaultSession::new();
+        assert!(validate_data(COMPLETE_LEDGER).is_ok());
+        session
+            .setup(directory.path(), PASS, COMPLETE_LEDGER)
+            .unwrap();
+        let before = fs::read(vault_path(directory.path())).unwrap();
+
+        for path in ["root", "accounts", "transactions", "budgets", "drafts"] {
+            let mut ledger: serde_json::Value = serde_json::from_str(COMPLETE_LEDGER).unwrap();
+            let object = if path == "root" {
+                ledger.as_object_mut().unwrap()
+            } else {
+                ledger[path][0].as_object_mut().unwrap()
+            };
+            object.insert(
+                "unexpected".into(),
+                serde_json::json!({"secret": "preserve"}),
+            );
+            let data = serde_json::to_string(&ledger).unwrap();
+            assert!(validate_data(&data).is_err(), "{path}");
+            assert!(session.save(directory.path(), &data).is_err(), "{path}");
+            assert_eq!(fs::read(vault_path(directory.path())).unwrap(), before);
+
+            let import_dir = tempfile::tempdir().unwrap();
+            let source = import_dir.path().join("ledger.json");
+            fs::write(&source, &data).unwrap();
+            let import_session = VaultSession::new();
+            assert!(
+                import_session
+                    .setup(import_dir.path(), PASS, &data)
+                    .is_err(),
+                "{path}"
+            );
+            assert!(
+                import_session
+                    .migrate(import_dir.path(), PASS, "ledger.json")
+                    .is_err(),
+                "{path}"
+            );
+            assert!(!vault_exists(import_dir.path()));
+            assert_eq!(fs::read_to_string(source).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn authenticated_legacy_unknown_fields_survive_unlock_and_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let legacy = r#"{"version":1,"extra":{"preserve":[1,2]},"accounts":[{"id":"a","name":"Account","bank":"Bank","iban":"","balance":100,"color":"blue","kind":"Cash","extra":"account"}],"transactions":[{"id":"t","accountId":"a","merchant":"Shop","note":"","date":"2026-01-01","amount":-1,"category":"Groceries","extra":"transaction"}],"budgets":[{"id":"b","category":"Groceries","limit":100,"extra":"budget"}],"drafts":[{"id":"d","accountId":"a","recipient":"Person","iban":"","amount":1,"reference":"","extra":"draft"}]}"#;
+        let key = [7_u8; 32];
+        let envelope = create_envelope(PASS, &key, legacy.as_bytes(), false).unwrap();
+        let encoded = serde_json::to_vec(&envelope).unwrap();
+        fs::write(vault_path(directory.path()), &encoded).unwrap();
+        fs::write(previous_path(directory.path()), &encoded).unwrap();
+        let session = VaultSession::new();
+
+        assert!(validate_data(legacy).is_err());
+        session.unlock(directory.path(), PASS).unwrap();
+        assert_eq!(
+            session.load(directory.path()).unwrap().as_deref(),
+            Some(legacy)
+        );
+        assert!(session.save(directory.path(), legacy).is_err());
+        assert_eq!(fs::read(vault_path(directory.path())).unwrap(), encoded);
+        session.lock().unwrap();
+
+        assert!(session
+            .recover_previous_with_cleanup(directory.path(), "wrong passphrase", || Ok(()))
+            .is_err());
+        assert_eq!(fs::read(previous_path(directory.path())).unwrap(), encoded);
+        session
+            .recover_previous_with_cleanup_and_entropy(
+                directory.path(),
+                PASS,
+                || Ok(()),
+                |bytes| {
+                    bytes.fill(0);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            session.load(directory.path()).unwrap().as_deref(),
+            Some(legacy)
+        );
+        assert_eq!(fs::read(previous_path(directory.path())).unwrap(), encoded);
+        session.lock().unwrap();
+        session.unlock(directory.path(), PASS).unwrap();
+        assert_eq!(
+            session.load(directory.path()).unwrap().as_deref(),
+            Some(legacy)
+        );
+    }
 
     #[test]
     fn legacy_argon2id_derivation_remains_compatible() {

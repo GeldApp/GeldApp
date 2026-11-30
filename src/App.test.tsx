@@ -18,6 +18,14 @@ const click = async (element:Element) => {await act(async()=>{(element as HTMLEl
 function button(text:string) { const result=[...host.querySelectorAll('button')].find(el=>el.textContent?.includes(text));if(!result)throw new Error(`Missing button: ${text}`);return result; }
 function change(element:HTMLInputElement|HTMLTextAreaElement,value:string) {const prototype=element instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(prototype,'value')!.set!.call(element,value);element.dispatchEvent(new Event('input',{bubbles:true}));}
 async function mount() { await act(async()=>{root.render(<App/>);await Promise.resolve();}); }
+async function submitRecovery(text:string,size?:number) {
+ const file=new File([text],'corrected.json',{type:'application/json'});
+ Object.defineProperty(file,'text',{value:async()=>text});
+ if(size!==undefined)Object.defineProperty(file,'size',{value:size});
+ const get=vi.spyOn(FormData.prototype,'get').mockImplementation((name:string)=>name==='file'?file:null);
+ const form=host.querySelector<HTMLInputElement>('input[name="file"]')!.form!;
+ try {await act(async()=>{form.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));});} finally {get.mockRestore();}
+}
 beforeEach(()=>{(globalThis as typeof globalThis & {IS_REACT_ACT_ENVIRONMENT:boolean}).IS_REACT_ACT_ENVIRONMENT=true;native.enabled=false;native.raw='';native.calls=[];localStorage.clear();host=document.createElement('div');document.body.appendChild(host);root=createRoot(host);});
 afterEach(async()=>{await act(async()=>root.unmount());host.remove();vi.restoreAllMocks();vi.unstubAllGlobals();});
 
@@ -32,6 +40,14 @@ describe('ledger changes in the workspace',()=>{
   await act(async()=>{change(note,'A valid later edit');});await click(button('Done'));
   expect(host.textContent).toContain('Transaction updated.');
   if(isNative)expect(native.calls).toContain('save_ledger');else expect(JSON.parse(localStorage.getItem('geldapp.ledger.v1')!).transactions[0].note).toBe('A valid later edit');
+ });
+ it.each([false,true])('rejects a lone surrogate in a note without saving (native: %s)',async(isNative)=>{
+  const ledger=demoLedger();native.enabled=isNative;native.raw=JSON.stringify(ledger);localStorage.setItem('geldapp.ledger.v1',native.raw);await mount();
+  await click(button('REWE'));const note=host.querySelector('textarea')!;const original=note.value;
+  await act(async()=>{change(note,'invalid \ud800');});
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('Cannot save this change');
+  expect(note.value).toBe(original);expect((button('Done') as HTMLButtonElement).disabled).toBe(true);
+  expect(localStorage.getItem('geldapp.ledger.v1')).toBe(native.raw);expect(native.calls).not.toContain('save_ledger');
  });
  it('keeps the existing ledger when adding an account would exceed the collection limit',async()=>{
   const ledger=demoLedger();ledger.accounts=Array.from({length:MAX_ACCOUNTS},(_,i)=>({...ledger.accounts[0],id:i===0?'n26':i===1?'ing':i===2?'cash':`account-${i}`}));localStorage.setItem('geldapp.ledger.v1',JSON.stringify(ledger));await mount();
@@ -59,17 +75,40 @@ describe('ledger changes in the workspace',()=>{
   await mount();
   expect(host.textContent).toContain('Your browser data needs recovery.');
   expect(host.textContent).toContain('normal editing is disabled');
-  expect(host.textContent).not.toContain('Validate and restore');
+  expect(button('Validate and restore corrected ledger')).toBeDefined();
   await click(button('Download unencrypted JSON'));
   if(!downloaded)throw new Error('Recovery download was not created');const blob:Blob=downloaded;
   const contents=await new Promise<string>((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result as string);reader.onerror=()=>reject(reader.error);reader.readAsText(blob);});
   expect(contents).toBe(raw);expect(localStorage.getItem('geldapp.ledger.v1')).toBe(raw);expect(setItem).not.toHaveBeenCalled();
  });
- it('offers read-only export for an oversized stored browser ledger',async()=>{
+ it('offers export and corrected restore for an oversized stored browser ledger',async()=>{
   const raw=' '.repeat(MAX_LEDGER_BYTES+1);const getItem=vi.spyOn(Storage.prototype,'getItem').mockReturnValue(raw);const setItem=vi.spyOn(Storage.prototype,'setItem');
   await mount();
   expect(host.textContent).toContain('Your browser data needs recovery.');expect(button('Download unencrypted JSON')).toBeDefined();
-  expect(host.textContent).not.toContain('Validate and restore');expect(getItem).toHaveBeenCalled();expect(setItem).not.toHaveBeenCalled();
+  expect(button('Validate and restore corrected ledger')).toBeDefined();expect(getItem).toHaveBeenCalled();expect(setItem).not.toHaveBeenCalled();
+ });
+ it.each(['malformed','invalid','oversized'])('rejects a %s corrected browser ledger without replacing the original',async(kind)=>{
+  const ledger=demoLedger();ledger.transactions[0].note='x'.repeat(MAX_TEXT_BYTES+1);
+  const raw=JSON.stringify(ledger);localStorage.setItem('geldapp.ledger.v1',raw);const setItem=vi.spyOn(Storage.prototype,'setItem');await mount();
+  const candidate=kind==='malformed'?'{broken':kind==='invalid'?raw:JSON.stringify(demoLedger());
+  await submitRecovery(candidate,kind==='oversized'?MAX_LEDGER_BYTES+1:undefined);
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('Could not restore the corrected ledger');
+  expect(host.textContent).toContain('Your browser data needs recovery.');expect(localStorage.getItem('geldapp.ledger.v1')).toBe(raw);expect(setItem).not.toHaveBeenCalled();
+ });
+ it('preserves browser data on save failure and permits editing after a successful restore',async()=>{
+  const legacy=demoLedger();legacy.transactions[0].note='x'.repeat(MAX_TEXT_BYTES+1);
+  const raw=JSON.stringify(legacy);localStorage.setItem('geldapp.ledger.v1',raw);await mount();
+  expect(host.querySelector<HTMLInputElement>('input[type="checkbox"]')?.required).toBe(true);
+  const corrected=demoLedger();const setItem=vi.spyOn(Storage.prototype,'setItem').mockImplementation(()=>{throw new Error('Storage full');});
+  await submitRecovery(JSON.stringify(corrected));
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('Storage full');
+  expect(host.textContent).toContain('Your browser data needs recovery.');expect(localStorage.getItem('geldapp.ledger.v1')).toBe(raw);
+  setItem.mockRestore();await submitRecovery(JSON.stringify(corrected));
+  expect(host.textContent).not.toContain('Your browser data needs recovery.');
+  expect(JSON.parse(localStorage.getItem('geldapp.ledger.v1')!)).toEqual(corrected);
+  await click(button('REWE'));const note=host.querySelector('textarea')!;
+  await act(async()=>{change(note,'Edited after recovery');});await click(button('Done'));
+  expect(JSON.parse(localStorage.getItem('geldapp.ledger.v1')!).transactions[0].note).toBe('Edited after recovery');
  });
  it('does not replace malformed browser data with a demo ledger',async()=>{
   const raw='{broken';localStorage.setItem('geldapp.ledger.v1',raw);const setItem=vi.spyOn(Storage.prototype,'setItem');await mount();

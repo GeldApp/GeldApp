@@ -43,20 +43,32 @@ export function utf8ByteLength(value: string, stopAt = MAX_LEDGER_BYTES): number
   return bytes;
 }
 function bounded(value: unknown, max = MAX_TEXT_BYTES): value is string {
-  return typeof value === 'string' && utf8ByteLength(value) <= max;
+  if (typeof value !== 'string') return false;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const next = value.charCodeAt(++i);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+    } else if (c >= 0xdc00 && c <= 0xdfff) return false;
+  }
+  return utf8ByteLength(value) <= max;
+}
+function exactKeys(value: unknown, keys: string[]): boolean {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) &&
+    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 }
 export function validateLedger(input: unknown): Ledger {
   const data = input as Ledger;
-  if (!data || data.version !== 1 || !Array.isArray(data.accounts) || !Array.isArray(data.transactions) || !Array.isArray(data.budgets) || !Array.isArray(data.drafts)) throw new Error('This is not a valid GeldApp backup.');
+  if (!exactKeys(data, ['version','accounts','transactions','budgets','drafts']) || data.version !== 1 || !Array.isArray(data.accounts) || !Array.isArray(data.transactions) || !Array.isArray(data.budgets) || !Array.isArray(data.drafts)) throw new Error('This is not a valid GeldApp backup.');
   if (data.accounts.length > MAX_ACCOUNTS || data.transactions.length > MAX_TRANSACTIONS || data.budgets.length > MAX_BUDGETS || data.drafts.length > MAX_DRAFTS) throw new Error('Ledger exceeds supported collection limits.');
   const int = (v: unknown) => Number.isSafeInteger(v);
-  if (data.accounts.some(a => !a || !bounded(a.id, MAX_ID_BYTES) || !bounded(a.name) || !bounded(a.bank) || !bounded(a.iban, 64) || !bounded(a.color, 64) || !int(a.balance) || !['Current account','Savings','Cash'].includes(a.kind))) throw new Error('Invalid account data.');
+  if (data.accounts.some(a => !exactKeys(a, ['id','name','bank','iban','balance','color','kind']) || !bounded(a.id, MAX_ID_BYTES) || !bounded(a.name) || !bounded(a.bank) || !bounded(a.iban, 64) || !bounded(a.color, 64) || !int(a.balance) || !['Current account','Savings','Cash'].includes(a.kind))) throw new Error('Invalid account data.');
   const ids = new Set(data.accounts.map(a => a.id));
   if (ids.size !== data.accounts.length) throw new Error('Duplicate account IDs.');
-  if (data.transactions.some(t => !t || !bounded(t.id, MAX_ID_BYTES) || !bounded(t.accountId, MAX_ID_BYTES) || !ids.has(t.accountId) || !bounded(t.merchant) || !bounded(t.note) || !validDate(t.date) || !int(t.amount) || !categories.includes(t.category))) throw new Error('Invalid transaction data.');
+  if (data.transactions.some(t => !exactKeys(t, ['id','accountId','merchant','note','date','amount','category']) || !bounded(t.id, MAX_ID_BYTES) || !bounded(t.accountId, MAX_ID_BYTES) || !ids.has(t.accountId) || !bounded(t.merchant) || !bounded(t.note) || !validDate(t.date) || !int(t.amount) || !categories.includes(t.category))) throw new Error('Invalid transaction data.');
   if (new Set(data.transactions.map(t=>t.id)).size !== data.transactions.length) throw new Error('Duplicate transaction IDs.');
-  if (data.budgets.some(b => !b || !bounded(b.id, MAX_ID_BYTES) || !categories.includes(b.category) || !int(b.limit) || b.limit <= 0)) throw new Error('Invalid budget data.');
-  if (data.drafts.some(d => !d || !bounded(d.id, MAX_ID_BYTES) || !bounded(d.accountId, MAX_ID_BYTES) || !ids.has(d.accountId) || !bounded(d.recipient) || !bounded(d.iban, 64) || !int(d.amount) || d.amount <= 0 || !bounded(d.reference))) throw new Error('Invalid payment draft.');
+  if (data.budgets.some(b => !exactKeys(b, ['id','category','limit']) || !bounded(b.id, MAX_ID_BYTES) || !categories.includes(b.category) || !int(b.limit) || b.limit <= 0)) throw new Error('Invalid budget data.');
+  if (data.drafts.some(d => !exactKeys(d, ['id','accountId','recipient','iban','amount','reference']) || !bounded(d.id, MAX_ID_BYTES) || !bounded(d.accountId, MAX_ID_BYTES) || !ids.has(d.accountId) || !bounded(d.recipient) || !bounded(d.iban, 64) || !int(d.amount) || d.amount <= 0 || !bounded(d.reference))) throw new Error('Invalid payment draft.');
   return data;
 }
 export function validDate(value: unknown): value is string {
@@ -122,7 +134,7 @@ export function importTransactions(ledger: Ledger, incoming: Transaction[]): {le
   validateLedger(ledger);
   if (incoming.length > MAX_TRANSACTIONS) throw new Error('Import up to 10,000 rows at a time.');
   const accountIds = new Set(ledger.accounts.map(a=>a.id));
-  if (incoming.some(t => !t || !bounded(t.id, MAX_ID_BYTES) || !bounded(t.accountId, MAX_ID_BYTES) || !accountIds.has(t.accountId) || !bounded(t.merchant) || !bounded(t.note) || !validDate(t.date) || !Number.isSafeInteger(t.amount) || !categories.includes(t.category))) throw new Error('Invalid transaction data.');
+  if (incoming.some(t => !exactKeys(t, ['id','accountId','merchant','note','date','amount','category']) || !bounded(t.id, MAX_ID_BYTES) || !bounded(t.accountId, MAX_ID_BYTES) || !accountIds.has(t.accountId) || !bounded(t.merchant) || !bounded(t.note) || !validDate(t.date) || !Number.isSafeInteger(t.amount) || !categories.includes(t.category))) throw new Error('Invalid transaction data.');
   const signature = (t:Transaction) => JSON.stringify([t.accountId,t.date,t.merchant,t.amount,t.note]);
   const seen = new Set(ledger.transactions.map(signature));
   const unique = incoming.filter(t=> { const key=signature(t); if(seen.has(key)) return false; seen.add(key); return true; });

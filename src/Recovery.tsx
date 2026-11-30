@@ -2,12 +2,32 @@ import { useState, type FormEvent } from 'react';
 import { MAX_BACKUP_BYTES, MAX_LEDGER_BYTES, utf8ByteLength, validateLedger, type Ledger } from './domain';
 import { decryptRecoveryBackup, download, encryptRecoveryBackup, saveLedger } from './storage';
 
-export function BrowserRecovery({raw}:{raw:string}) {
+async function restoreCorrectedLedger(form:HTMLFormElement) {
+ const file=new FormData(form).get('file');
+ if(!(file instanceof File)||!file.size)throw new Error('Choose a corrected JSON file.');
+ if(file.size>MAX_LEDGER_BYTES)throw new Error('Ledger exceeds 30 MB.');
+ const text=await file.text();
+ if(utf8ByteLength(text)>MAX_LEDGER_BYTES)throw new Error('Ledger exceeds 30 MB.');
+ const ledger=validateLedger(JSON.parse(text));
+ await saveLedger(ledger);
+ return ledger;
+}
+
+export function BrowserRecovery({raw,onRestored}:{raw:string;onRestored:(ledger:Ledger)=>void}) {
+ const [error,setError]=useState('');const [busy,setBusy]=useState(false);
+ async function restore(event:FormEvent<HTMLFormElement>) {
+  event.preventDefault();setError('');setBusy(true);
+  try {const ledger=await restoreCorrectedLedger(event.currentTarget);onRestored(ledger);}
+  catch(e) {setError(`Could not restore the corrected ledger: ${(e as Error).message}`);} finally {setBusy(false);}
+ }
  return <main className="vault-screen"><section className="vault-card">
   <h1>Your browser data needs recovery.</h1>
   <p>The saved browser ledger cannot be opened under the current limits or validation rules. It has been left untouched, and normal editing is disabled to prevent data loss.</p>
   <p>Download the original data before making any changes. This JSON is unencrypted and may contain financial data; store and delete it securely. Browser preview storage is also unencrypted.</p>
-  <button type="button" className="button secondary full-width" onClick={()=>download('GeldApp-recovery.json',raw)}>Download unencrypted JSON</button>
+  <button type="button" className="button secondary full-width" disabled={busy} onClick={()=>download('GeldApp-recovery.json',raw)}>Download unencrypted JSON</button>
+  <p>Make a separate corrected JSON copy within the current limits, then select it below. Keep the original recovery copy safe: restoring replaces the saved browser ledger.</p>
+  <form onSubmit={restore}><label className="field"><span>Corrected JSON ledger</span><input name="file" type="file" accept=".json,application/json" required/></label><label className="checkbox-field"><input type="checkbox" required/>I have kept a recovery copy and understand this replaces the current workspace.</label><button className="button secondary full-width" disabled={busy}>Validate and restore corrected ledger</button></form>
+  {error&&<p className="form-error" role="alert">{error}</p>}
  </section></main>;
 }
 
@@ -20,7 +40,7 @@ export function Recovery({raw,onRestored,onLock}:{raw:string;onRestored:(ledger:
  }
  async function restore(event:FormEvent<HTMLFormElement>) {
   event.preventDefault();setError('');setBusy(true);
-  try { const f=new FormData(event.currentTarget);const file=f.get('file');if(!(file instanceof File)||!file.size)throw new Error('Choose a corrected JSON file.');if(file.size>MAX_LEDGER_BYTES)throw new Error('Ledger exceeds 30 MB.');const text=await file.text();if(utf8ByteLength(text)>MAX_LEDGER_BYTES)throw new Error('Ledger exceeds 30 MB.');const ledger=validateLedger(JSON.parse(text));await saveLedger(ledger);onRestored(ledger); }
+  try { const ledger=await restoreCorrectedLedger(event.currentTarget);onRestored(ledger); }
   catch(e) { setError(`Could not restore the corrected ledger: ${(e as Error).message}`); } finally { setBusy(false); }
  }
  async function lock() { setError('');setBusy(true);try { await onLock(); } catch(e) {setError((e as Error).message||'Could not lock the vault.');setBusy(false);} }
