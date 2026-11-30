@@ -173,10 +173,7 @@ fn parse_segment(data: &[u8], start: usize) -> Result<(RawSegment, usize)> {
 
     loop {
         if pos >= len {
-            if !current_deg.0.is_empty() {
-                degs.push(current_deg);
-            }
-            break;
+            return Err(FinTSError::Parse("Unterminated FinTS segment".into()));
         }
 
         match data[pos] {
@@ -284,8 +281,6 @@ fn parse_segment(data: &[u8], start: usize) -> Result<(RawSegment, usize)> {
             }
         }
     }
-
-    Ok((RawSegment { degs }, pos))
 }
 
 /// Helper: append text to the current data element being built in a DEG.
@@ -364,6 +359,25 @@ mod tests {
         let seg = &segments[0];
         assert_eq!(seg.deg(1).get(0).as_bytes().unwrap(), b"HELLO");
         assert_eq!(seg.deg(2).get_str(0), "next");
+    }
+
+    #[test]
+    fn requires_unescaped_terminators_outside_binary_data() {
+        for data in [
+            &b"TEST:1:1+value"[..],
+            &b"TEST:1:1+value?'"[..],
+            &b"TEST:1:1+@1@'"[..],
+            &b"TEST:1:1+ok'TEST:2:1+@1@'"[..],
+        ] {
+            assert!(parse_inner_segments(data).is_err(), "{data:?}");
+        }
+        for data in [
+            &b"TEST:1:1+value?''"[..],
+            &b"TEST:1:1+@1@''"[..],
+            &b"TEST:1:1+@3@'?' \x20' \r\n"[..],
+        ] {
+            assert!(parse_inner_segments(data).is_ok(), "{data:?}");
+        }
     }
 
     #[test]

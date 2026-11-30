@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
+use crate::error::{FinTSError, Result};
 use crate::parser::{DataElement, RawSegment, DEG};
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -446,30 +447,35 @@ impl ResponseCode {
     }
 
     /// Parse response codes from a segment's DEGs (skip header at index 0).
-    pub fn parse_from_segment(seg: &RawSegment) -> Vec<ResponseCode> {
+    pub fn parse_from_segment(seg: &RawSegment) -> Result<Vec<ResponseCode>> {
         let mut codes = Vec::new();
         for i in 1..seg.deg_count() {
             let d = seg.deg(i);
-            if d.len() >= 3 {
-                let code = d.get_str(0);
-                if code.is_empty() {
-                    continue;
-                }
-                let text = d.get_str(2);
-                let mut params = Vec::new();
-                for j in 3..d.len() {
-                    let p = d.get(j).as_text();
-                    if !p.is_empty() {
-                        params.push(p);
-                    }
-                }
-                codes.push(ResponseCode {
-                    kind: ResponseCodeKind::from_code(&code, &params),
-                    text,
-                });
+            let code = d.get_str(0);
+            if d.len() < 3 || code.is_empty() {
+                return Err(FinTSError::Parse(
+                    "Malformed FinTS response code group".into(),
+                ));
             }
+            let text = d.get_str(2);
+            let mut params = Vec::new();
+            for j in 3..d.len() {
+                let p = d.get(j).as_text();
+                if !p.is_empty() {
+                    params.push(p);
+                }
+            }
+            codes.push(ResponseCode {
+                kind: ResponseCodeKind::from_code(&code, &params),
+                text,
+            });
         }
-        codes
+        if codes.is_empty() {
+            return Err(FinTSError::Parse(
+                "Missing FinTS response code group".into(),
+            ));
+        }
+        Ok(codes)
     }
 
     /// Raw code string for logging/display.

@@ -1299,8 +1299,8 @@ fn parse_response(
     let mut segment_codes = Vec::new();
     for seg in &all_segments {
         match seg.segment_type() {
-            "HIRMG" => global_codes.extend(ResponseCode::parse_from_segment(seg)),
-            "HIRMS" => segment_codes.extend(ResponseCode::parse_from_segment(seg)),
+            "HIRMG" => global_codes.extend(ResponseCode::parse_from_segment(seg)?),
+            "HIRMS" => segment_codes.extend(ResponseCode::parse_from_segment(seg)?),
             _ => {}
         }
     }
@@ -1485,6 +1485,48 @@ mod envelope_tests {
     fn parses_well_formed_response_envelope() {
         let response = parse(&response_with_payload(b"HIRMG:4:2+0020::OK'")).unwrap();
         assert!(response.global_codes[0].kind.is_success());
+    }
+
+    #[test]
+    fn rejects_malformed_status_groups_even_with_success() {
+        for payload in [
+            &b"HIRMG:4:2+0020::OK+9040'"[..],
+            &b"HIRMG:4:2+0020::OK+9040:'"[..],
+            &b"HIRMG:4:2+0020::OK+::missing code'"[..],
+            &b"HIRMG:4:2+0020::OK'HIRMS:5:2+9040:'"[..],
+            &b"HIRMG:4:2+0020::OK'HIRMS:5:2'"[..],
+        ] {
+            assert!(
+                matches!(parse(&response_with_payload(payload)), Err(FinTSError::Parse(_))),
+                "{payload:?}"
+            );
+        }
+        let response = parse(&response_with_payload(
+            b"HIRMG:4:2+0020::OK'HIRMS:5:2+9040::Authentication missing'",
+        ))
+        .unwrap();
+        assert!(matches!(response.check_errors(), Err(FinTSError::Auth(_))));
+        let unwrapped = b"HNHBK:1:3+0+300+0+1'HIRMG:3:2+9800::Rejected+9040'HNHBS:4:1+1'";
+        assert!(matches!(parse(unwrapped), Err(FinTSError::Parse(_))));
+    }
+
+    #[test]
+    fn rejects_unterminated_inner_financial_and_account_segments() {
+        for segment in [
+            &b"HISAL:5:7+1::280:12345678+name+EUR+C:1:EUR:20260315"[..],
+            &b"HIUPD:5:6+1::280:12345678+DE111234567800000001+test1++EUR+Fullname++Girokonto"[..],
+            &b"HIUPD:5:6+name?'"[..],
+            &b"HISAL:5:7+@1@'"[..],
+        ] {
+            let mut payload = b"HIRMG:4:2+0020::OK'".to_vec();
+            payload.extend_from_slice(segment);
+            assert!(
+                matches!(parse(&response_with_payload(&payload)), Err(FinTSError::Parse(_))),
+                "{segment:?}"
+            );
+        }
+        let valid = b"HIRMG:4:2+0020::OK'HIUPD:5:6+1::280:12345678+DE111234567800000001+test1++EUR+Fullname++Girokonto'HISAL:6:7+1::280:12345678+name+EUR+C:1:EUR:20260315'";
+        assert!(parse(&response_with_payload(valid)).is_ok());
     }
 
     #[test]
