@@ -16,7 +16,7 @@ describe('native vault setup', () => {
       timeoutMsg: 'The compiled app did not reach the isolated vault setup screen.',
     });
 
-    const passphraseFields = await $$('input[type="password"]');
+    const passphraseFields = await $$('form[data-vault-setup] input[type="password"]');
     assert.equal(passphraseFields.length, 2, (await browser.getPageSource()).slice(0, 4_000));
     await passphraseFields[0].setValue(passphrase);
     await passphraseFields[1].setValue(passphrase);
