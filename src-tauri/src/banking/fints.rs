@@ -428,7 +428,9 @@ fn parse_booked_transactions(
     let mut ids = HashSet::new();
 
     for statement in statements {
-        if statement.opening_balance.iso_currency_code != "EUR" {
+        if statement.opening_balance.iso_currency_code != "EUR"
+            || statement.closing_balance.iso_currency_code != "EUR"
+        {
             return Err(ConnectorError::OtherFailure);
         }
         for mut entry in statement.statement_lines {
@@ -807,6 +809,51 @@ mod fints_rs_adapter_tests {
                 assert!(result.is_err(), "{scenario}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn connector_rejects_untrusted_status_and_outer_segments() {
+        for scenario in [
+            "",
+            "unknown_global_status",
+            "unknown_segment_status",
+            "outer_business",
+            "outer_status",
+        ] {
+            let (connector, _server) = connector_with_scenario("1234", scenario);
+            let id = test_account_id();
+            connector.accounts.lock().unwrap().insert(
+                id.clone(),
+                CachedAccount {
+                    account: Account::new("DE11123456780000000001", "GENODE23X42").unwrap(),
+                },
+            );
+            let result = connector.booked_balance(&id).await;
+            if scenario.is_empty() {
+                assert_eq!(result.unwrap().minor_units, 152342);
+            } else {
+                assert_eq!(result, Err(ConnectorError::RequestFailure), "{scenario}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn connector_rejects_non_eur_closing_balance_in_later_statement() {
+        let (connector, _server) = connector_with_scenario("1234", "non_eur_closing");
+        let id = test_account_id();
+        connector.accounts.lock().unwrap().insert(
+            id.clone(),
+            CachedAccount {
+                account: Account::new("DE11123456780000000001", "GENODE23X42").unwrap(),
+            },
+        );
+        let date = NaiveDate::from_ymd_opt(2015, 3, 1).unwrap();
+        assert_eq!(
+            connector
+                .transaction_history(&id, DateRange::new(date, date))
+                .await,
+            Err(ConnectorError::OtherFailure)
+        );
     }
 
     #[tokio::test]

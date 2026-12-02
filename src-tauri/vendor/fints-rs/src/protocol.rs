@@ -1267,6 +1267,15 @@ fn parse_response(
         ));
     }
     let wrapped = count("HNVSD") == 1;
+    if wrapped && (outer_segments.len() != 4
+        || outer_segments[1].segment_type() != "HNVSK"
+        || outer_segments[2].segment_type() != "HNVSD")
+    {
+        return Err(FinTSError::Parse("Invalid wrapped FinTS response envelope".into()));
+    }
+    if !wrapped && count("HNVSK") != 0 {
+        return Err(FinTSError::Parse("Incomplete FinTS response envelope".into()));
+    }
     if !wrapped && count("HIRMG") == 0 {
         return Err(FinTSError::Parse(
             "Incomplete FinTS response envelope".into(),
@@ -1308,6 +1317,12 @@ fn parse_response(
         return Err(FinTSError::Parse(
             "FinTS response is missing global status codes".into(),
         ));
+    }
+    if global_codes.iter().chain(&segment_codes).any(|code| matches!(code.kind, ResponseCodeKind::Unknown(_))) {
+        return Err(FinTSError::Parse("Unrecognized FinTS response status class".into()));
+    }
+    if !global_codes.iter().any(|code| code.kind.is_success() || code.kind.is_error()) {
+        return Err(FinTSError::Parse("FinTS response has no conclusive global status".into()));
     }
     if !wrapped && !global_codes.iter().any(|code| code.kind.is_error()) {
         return Err(FinTSError::Parse(
@@ -1554,6 +1569,30 @@ mod envelope_tests {
         }
         let success = b"HNHBK:1:3+0+300+0+1'HIRMG:3:2+0020::OK'HNHBS:4:1+1'";
         assert!(parse(success).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_status_classes_and_inconclusive_global_status() {
+        for payload in [
+            &b"HIRMG:4:2+1234::Unknown'"[..],
+            &b"HIRMG:4:2+0020::OK+1234::Unknown'"[..],
+            &b"HIRMG:4:2+0020::OK'HIRMS:5:2+1234::Unknown'"[..],
+            &b"HIRMG:4:2+3076::Warning only'"[..],
+        ] {
+            assert!(matches!(parse(&response_with_payload(payload)), Err(FinTSError::Parse(_))));
+        }
+        assert!(parse(&response_with_payload(b"HIRMG:4:2+0020::OK'HIRMS:5:2+3076::Warning'")).is_ok());
+    }
+
+    #[test]
+    fn rejects_unprotected_segments_in_wrapped_envelopes() {
+        for extra in ["HISAL:4:7+data'", "HIRMG:4:2+0020::OK'", "HIRMS:4:2+0010::OK'"] {
+            let wire = String::from_utf8(response_with_payload(b"HIRMG:4:2+0020::OK'")).unwrap();
+            let wire = wire.replace("HNHBS:3:1", &format!("{extra}HNHBS:3:1"));
+            assert!(matches!(parse(wire.as_bytes()), Err(FinTSError::Parse(_))));
+        }
+        let valid = parse(&response_with_payload(b"HIRMG:4:2+9910::Invalid PIN'")).unwrap();
+        assert!(matches!(valid.check_errors(), Err(FinTSError::PinWrong)));
     }
 
     #[test]

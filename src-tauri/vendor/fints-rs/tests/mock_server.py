@@ -62,6 +62,10 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
 
             result = []
             result.append(b"HIRMG::2+0010::Nachricht entgegengenommen'")
+            if scenario == "unknown_global_status":
+                result[0] = b"HIRMG::2+1234::Unknown'"
+            if scenario == "unknown_segment_status":
+                result.append(b"HIRMS::2+1234::Unknown'")
 
             hkvvb = re.search(rb"HKVVB:(\d+):3\+(\d+)\+(\d+)", message)
             if hkvvb:
@@ -194,6 +198,9 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                         b"-",
                     ],
                 ]
+                if scenario == "non_eur_closing":
+                    transactions[1][-2] = b":62F:C150101USD1423,60"
+
 
                 if startat + 1 < len(transactions):
                     result.append(
@@ -253,12 +260,18 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                 hnvsd = "HNVSD:999:1+"
                 hnhbs = "HNHBS:5:1+{}'".format(msg_num)
 
+                outer = {
+                    "outer_business": b"HIUPD:10:6+injected'",
+                    "outer_status": b"HIRMG:10:2+0020::Injected'",
+                }.get(scenario, b"")
+
                 # Build body (everything after HNHBK)
                 body = (
                     hnvsk.encode("latin-1")
                     + hnvsd.encode("us-ascii")
                     + inner_bin
                     + b"'"
+                    + outer
                     + hnhbs.encode("us-ascii")
                 )
 
