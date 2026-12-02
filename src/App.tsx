@@ -31,6 +31,7 @@ export default function App() {
  const vaultStatusRef=useRef<VaultStatus|null>(null);
  const sessionRef=useRef(new SessionEpoch());
  const statusRequestSequence=useRef(new LatestRequest());
+ const loadSequence=useRef(new LatestRequest());
  const handleNativeLockRef=useRef<(event:VaultLockedEvent)=>void>(()=>{});
  const refreshSessionRef=useRef<(loadIfNeeded:boolean)=>Promise<void>>(async()=>{});
  const clearUnlockedWorkspaceRef=useRef<()=>void>(()=>{});
@@ -53,7 +54,7 @@ export default function App() {
    await refreshSessionRef.current(true);
   };
   void init().catch(e=>{if(alive)setLoadError(String(e));});
-  return()=>{alive=false;for(const stop of unlisten)stop();statusRequestSequence.current.invalidate();sessionRef.current.invalidatePendingUiWork();};
+  return()=>{alive=false;for(const stop of unlisten)stop();statusRequestSequence.current.invalidate();loadSequence.current.invalidate();sessionRef.current.invalidatePendingUiWork();};
  },[]);
  useEffect(()=>{
   if(!ledger||vaultGeneration===undefined||(!browserPreview&&!vaultUnlocked))return;
@@ -147,10 +148,11 @@ export default function App() {
    if((loadIfNeeded||!ledgerRef.current)&&needsLoad){
     const ticket=status.browser_preview?null:sessionRef.current.capture();
     if(!status.browser_preview&&!ticket)return;
+    const load=loadSequence.current.start();const current=()=>loadSequence.current.isCurrent(load)&&(status.browser_preview||sessionRef.current.isCurrent(ticket));
     setLoadError('');
     try {
-     await applyIfCurrent(loadLedger(ticket?.generation??status.generation),()=>status.browser_preview||sessionRef.current.isCurrent(ticket),(data)=>{skipNextSave.current=Boolean(data);setLedger(data||demoLedger());});
-    } catch(e) { if(status.browser_preview||sessionRef.current.isCurrent(ticket)){if(e instanceof LedgerRecoveryRequired)setRecoveryRaw(e.raw);else setLoadError(String(e));} }
+     await applyIfCurrent(loadLedger(ticket?.generation??status.generation),current,(data)=>{skipNextSave.current=Boolean(data);setLedger(data||demoLedger());});
+    } catch(e) { if(current()){if(e instanceof LedgerRecoveryRequired)setRecoveryRaw(e.raw);else setLoadError(String(e));} }
    }
   }
   setSuspendedUi(false);
@@ -168,7 +170,8 @@ export default function App() {
   const ticket=sessionRef.current.capture();
   if(!ticket)return;
   setLoadError('');
-  try {await applyIfCurrent(loadLedger(generation),()=>sessionRef.current.isCurrent(ticket),(data)=>{skipNextSave.current=true;setLedger(data);});} catch(e) {if(!sessionRef.current.isCurrent(ticket))return;if(e instanceof LedgerRecoveryRequired)setRecoveryRaw(e.raw);else throw e;}
+  const load=loadSequence.current.start();const current=()=>loadSequence.current.isCurrent(load)&&sessionRef.current.isCurrent(ticket);
+  try {await applyIfCurrent(loadLedger(generation),current,(data)=>{skipNextSave.current=true;setLedger(data);});} catch(e) {if(!current())return;if(e instanceof LedgerRecoveryRequired)setRecoveryRaw(e.raw);else throw e;}
  }
  async function changeBiometric(enabled:boolean) { const ticket=sessionRef.current.capture();if(!ticket)return;try { await setVaultBiometric(enabled,ticket.generation);if(!sessionRef.current.isCurrent(ticket))return;await refreshSession(false);if(sessionRef.current.isCurrent(ticket))notify(enabled?'Touch ID can unlock this vault.':'Touch ID unlocking is off.'); } catch(e) { if(sessionRef.current.isCurrent(ticket))notify((e as Error).message||'Could not update Touch ID. Your passphrase still works.'); } }
  function captureUiWork() { const browser=vaultStatusRef.current?.browser_preview===true;const ticket=browser?null:sessionRef.current.capture();return {ticket,current:()=>browser||sessionRef.current.isCurrent(ticket)}; }
@@ -204,7 +207,7 @@ export default function App() {
  if(suspendedUi&&isTauri())return <div className="loading"><LockKeyhole/><h1>Securing your workspace.</h1><p>Checking vault status before showing your data.</p></div>;
  if(!vaultStatus)return <div className="loading"><span className="brand-symbol">g</span><p>Making room for clarity…</p></div>;
  if(!vaultStatus.browser_preview&&!vaultStatus.unlocked)return <VaultGate status={vaultStatus} onUnlocked={completeUnlock} isGenerationCurrent={generation=>sessionRef.current.isGenerationCurrent(generation)} reconcileStatus={()=>refreshSession(false)}/>;
- if(recoveryRaw!==null){const work=captureUiWork();if(!vaultStatus.browser_preview&&!work.ticket)return <div className="loading"><LockKeyhole/><h1>Securing your workspace.</h1></div>;const restored=(data:Ledger)=>{if(!work.current())return;skipNextSave.current=true;setLedger(data);setRecoveryRaw(null);};return vaultStatus.browser_preview?<BrowserRecovery raw={recoveryRaw} onRestored={restored}/>:<Recovery raw={recoveryRaw} generation={work.ticket!.generation} isCurrent={work.current} onRestored={restored} onLock={async()=>{if(!work.current())return;await lockVault(work.ticket!.generation);if(!work.current())return;sessionRef.current.lock({generation:work.ticket!.generation+1,reason:'manual'});statusRequestSequence.current.invalidate();clearUnlockedWorkspace();setVaultStatus(current=>current?{...current,unlocked:false,generation:work.ticket!.generation+1,lock_reason:'manual'}:current);await refreshSession(false);}}/>;}
+ if(recoveryRaw!==null){const work=captureUiWork();if(!vaultStatus.browser_preview&&!work.ticket)return <div className="loading"><LockKeyhole/><h1>Securing your workspace.</h1></div>;const restored=(data:Ledger)=>{if(!work.current())return;loadSequence.current.invalidate();skipNextSave.current=true;setLedger(data);setRecoveryRaw(null);};return vaultStatus.browser_preview?<BrowserRecovery raw={recoveryRaw} onRestored={restored}/>:<Recovery raw={recoveryRaw} generation={work.ticket!.generation} isCurrent={work.current} onRestored={restored} onLock={async()=>{if(!work.current())return;await lockVault(work.ticket!.generation);if(!work.current())return;sessionRef.current.lock({generation:work.ticket!.generation+1,reason:'manual'});statusRequestSequence.current.invalidate();clearUnlockedWorkspace();setVaultStatus(current=>current?{...current,unlocked:false,generation:work.ticket!.generation+1,lock_reason:'manual'}:current);await refreshSession(false);}}/>;}
  if(!ledger)return <div className="loading"><span className="brand-symbol">g</span><p>Making room for clarity…</p></div>;
  const monthTx=ledger.transactions.filter(t=>t.date.startsWith(month));
  const income=monthTx.filter(t=>t.amount>0&&t.category!=='Transfers').reduce((s,t)=>s+t.amount,0);

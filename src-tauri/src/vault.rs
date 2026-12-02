@@ -60,6 +60,7 @@ pub struct Status {
     pub vault_exists: bool,
     pub unlocked: bool,
     pub legacy_files: Vec<String>,
+    pub legacy_directory: String,
     pub biometric_enabled: bool,
     pub biometric_available: bool,
     pub biometric_supported: bool,
@@ -314,6 +315,7 @@ impl VaultSession {
             vault_exists: vault_exists(directory),
             unlocked: state.key.is_some(),
             legacy_files: legacy_files(directory),
+            legacy_directory: directory.to_string_lossy().into_owned(),
             biometric_enabled: envelope.as_ref().is_some_and(|v| v.biometric_enabled),
             biometric_available,
             biometric_supported,
@@ -596,6 +598,60 @@ impl VaultSession {
             .map_err(|_| "Vault data is invalid".into())
     }
 
+    pub fn export_recovery_at(
+        &self,
+        generation: u32,
+        directory: &Path,
+        data: &str,
+    ) -> Result<String, String> {
+        if data.len() > 42_000_000 {
+            return Err("Recovery data exceeds 42 MB.".into());
+        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "Vault session is unavailable".to_string())?;
+        check_state(&state, generation)?;
+        if state.key.is_none() {
+            return Err("Vault is locked.".into());
+        }
+        if state.last_activity.elapsed() >= IDLE_TIMEOUT {
+            let event = lock_state(&mut state, "idle");
+            state.pending_lock_event = Some(event);
+            return Err("Vault locked after inactivity.".into());
+        }
+        // Keep the session locked through the plaintext write: an OS or idle
+        // lock cannot invalidate this generation until the export is complete.
+        for index in 0..10_000 {
+            let name = if index == 0 {
+                "GeldApp-recovery.json".to_string()
+            } else {
+                format!("GeldApp-recovery-{index}.json")
+            };
+            let path = directory.join(name);
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
+                Ok(mut file) => {
+                    if file.write_all(data.as_bytes()).is_err() {
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                        return Err("Could not write the recovery JSON.".into());
+                    }
+                    return Ok(path.to_string_lossy().into_owned());
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => return Err("Could not create the recovery JSON in Downloads.".into()),
+            }
+        }
+        Err("Could not choose an unused recovery filename in Downloads.".into())
+    }
+
     #[cfg(test)]
     pub fn save(&self, directory: &Path, data: &str) -> Result<(), String> {
         self.save_at(self.generation(), directory, data)
@@ -730,7 +786,7 @@ fn validate_ledger(data: &str, enforce_new_limits: bool) -> Result<(), String> {
         return Err("Ledger exceeds 30 MB".into());
     }
     if enforce_new_limits {
-        serde_json::from_str::<StrictLedgerData>(data)
+        serde_json::from_str::<StrictObject<StrictLedgerData>>(data)
             .map_err(|_| "Ledger is not a valid GeldApp ledger".to_string())?;
     }
     let ledger = Zeroizing::new(
@@ -812,10 +868,32 @@ fn validate_ledger(data: &str, enforce_new_limits: bool) -> Result<(), String> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StrictLedgerData {
     version: serde::de::IgnoredAny,
-    accounts: StrictSequence<StrictAccountData>,
-    transactions: StrictSequence<StrictTransactionData>,
-    budgets: StrictSequence<StrictBudgetData>,
-    drafts: StrictSequence<StrictDraftData>,
+    accounts: StrictSequence<StrictObject<StrictAccountData>>,
+    transactions: StrictSequence<StrictObject<StrictTransactionData>>,
+    budgets: StrictSequence<StrictObject<StrictBudgetData>>,
+    drafts: StrictSequence<StrictObject<StrictDraftData>>,
+}
+
+struct StrictObject<T>(std::marker::PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for StrictObject<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for ObjectVisitor<T> {
+            type Value = StrictObject<T>;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a ledger object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(StrictObject(std::marker::PhantomData))
+            }
+        }
+        deserializer.deserialize_map(ObjectVisitor(std::marker::PhantomData))
+    }
 }
 
 struct StrictSequence<T>(std::marker::PhantomData<T>);
@@ -1340,6 +1418,35 @@ mod tests {
         r#"{"version":1,"accounts":[],"transactions":[],"budgets":[],"drafts":[]}"#;
 
     #[test]
+    fn recovery_export_requires_current_unlocked_session_and_never_overwrites() {
+        let directory = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let session = VaultSession::new();
+        session.setup_at(0, directory.path(), PASS, LEDGER).unwrap();
+        fs::write(downloads.path().join("GeldApp-recovery.json"), "keep").unwrap();
+        let path = session
+            .export_recovery_at(0, downloads.path(), "secret")
+            .unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "secret");
+        assert_eq!(
+            fs::read_to_string(downloads.path().join("GeldApp-recovery.json")).unwrap(),
+            "keep"
+        );
+        session.lock_for_reason("sleep", false);
+        assert!(session
+            .export_recovery_at(0, downloads.path(), "stale")
+            .is_err());
+        assert_eq!(fs::read_dir(downloads.path()).unwrap().count(), 2);
+        session.set_os_active(true, "sleep");
+        session.unlock_at(1, directory.path(), PASS).unwrap();
+        session.state.lock().unwrap().last_activity = Instant::now() - IDLE_TIMEOUT;
+        assert!(session
+            .export_recovery_at(1, downloads.path(), "idle")
+            .is_err());
+        assert_eq!(fs::read_dir(downloads.path()).unwrap().count(), 2);
+    }
+
+    #[test]
     fn idle_lock_fences_stale_writes_and_preserves_the_last_commit() {
         let directory = tempfile::tempdir().unwrap();
         let session = VaultSession::new();
@@ -1440,6 +1547,87 @@ mod tests {
             assert!(!vault_exists(import_dir.path()));
             assert_eq!(fs::read_to_string(source).unwrap(), data);
         }
+    }
+
+    #[test]
+    fn positional_structs_are_rejected_for_writes_but_legacy_remains_recoverable() {
+        let account = r#"["a","Account","Bank","",100,"blue","Cash"]"#;
+        let transaction = r#"["t","a","Shop","","2026-01-01",-1,"Groceries"]"#;
+        let budget = r#"["b","Groceries",100]"#;
+        let draft = r#"["d","a","Person","",1,""]"#;
+        let originals = [
+            r#"{"id":"a","name":"Account","bank":"Bank","iban":"","balance":100,"color":"blue","kind":"Cash"}"#,
+            r#"{"id":"t","accountId":"a","merchant":"Shop","note":"","date":"2026-01-01","amount":-1,"category":"Groceries"}"#,
+            r#"{"id":"b","category":"Groceries","limit":100}"#,
+            r#"{"id":"d","accountId":"a","recipient":"Person","iban":"","amount":1,"reference":""}"#,
+        ];
+        let mut cases: Vec<String> = originals
+            .iter()
+            .zip([account, transaction, budget, draft])
+            .map(|(original, positional)| COMPLETE_LEDGER.replace(original, positional))
+            .collect();
+        cases.push(format!(
+            "[1,[{}],[{}],[{}],[{}]]",
+            originals[0], originals[1], originals[2], originals[3]
+        ));
+        let directory = tempfile::tempdir().unwrap();
+        let session = VaultSession::new();
+        session
+            .setup(directory.path(), PASS, COMPLETE_LEDGER)
+            .unwrap();
+        let before = fs::read(vault_path(directory.path())).unwrap();
+        for data in cases {
+            assert!(validate_ledger(&data, false).is_ok());
+            assert!(session.save(directory.path(), &data).is_err());
+            assert_eq!(fs::read(vault_path(directory.path())).unwrap(), before);
+            let import_dir = tempfile::tempdir().unwrap();
+            let source = import_dir.path().join("ledger.json");
+            fs::write(&source, &data).unwrap();
+            let imported = VaultSession::new();
+            assert!(imported.setup(import_dir.path(), PASS, &data).is_err());
+            assert!(imported
+                .migrate(import_dir.path(), PASS, "ledger.json")
+                .is_err());
+            assert!(!vault_exists(import_dir.path()));
+            assert_eq!(fs::read_to_string(source).unwrap(), data);
+            let key = [7_u8; 32];
+            let envelope = create_envelope(PASS, &key, data.as_bytes(), false).unwrap();
+            fs::write(
+                vault_path(import_dir.path()),
+                serde_json::to_vec(&envelope).unwrap(),
+            )
+            .unwrap();
+            imported.unlock(import_dir.path(), PASS).unwrap();
+            assert_eq!(
+                imported.load(import_dir.path()).unwrap().as_deref(),
+                Some(data.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn corrected_setup_preserves_over_limit_plaintext_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("ledger.json");
+        let legacy =
+            COMPLETE_LEDGER.replace("\"Shop\"", &format!("\"{}\"", "x".repeat(MAX_TEXT + 1)));
+        fs::write(&source, &legacy).unwrap();
+        let session = VaultSession::new();
+        assert!(session
+            .migrate(directory.path(), PASS, "ledger.json")
+            .is_err());
+        assert_eq!(
+            session.status(directory.path()).unwrap().legacy_directory,
+            directory.path().to_string_lossy()
+        );
+        session
+            .setup(directory.path(), PASS, COMPLETE_LEDGER)
+            .unwrap();
+        assert_eq!(fs::read_to_string(source).unwrap(), legacy);
+        assert_eq!(
+            session.load(directory.path()).unwrap().as_deref(),
+            Some(COMPLETE_LEDGER)
+        );
     }
 
     #[test]

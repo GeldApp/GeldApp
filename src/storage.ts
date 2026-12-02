@@ -3,7 +3,7 @@ import { MAX_BACKUP_BYTES, MAX_LEDGER_BYTES, utf8ByteLength, validateLedger, typ
 
 const key='geldapp.ledger.v1';
 export type BiometricSigningEntitlements={application_identifier:boolean;keychain_access_groups:boolean;application_groups:boolean};
-export type VaultStatus={vault_exists:boolean;unlocked:boolean;generation:number;session_active:boolean;lock_reason:string|null;legacy_files:string[];biometric_enabled:boolean;biometric_available:boolean;biometric_supported:boolean;biometric_signing_entitlements:BiometricSigningEntitlements|null;previous_vault_exists:boolean;browser_preview?:boolean};
+export type VaultStatus={vault_exists:boolean;unlocked:boolean;generation:number;session_active:boolean;lock_reason:string|null;legacy_files:string[];legacy_directory?:string;biometric_enabled:boolean;biometric_available:boolean;biometric_supported:boolean;biometric_signing_entitlements:BiometricSigningEntitlements|null;previous_vault_exists:boolean;browser_preview?:boolean};
 export type VaultSessionSnapshot={generation:number;session_active:boolean;unlocked:boolean;lock_reason:string|null};
 
 export async function getVaultStatus():Promise<VaultStatus> {
@@ -31,8 +31,7 @@ export async function loadLedger(generation:number):Promise<Ledger|null> {
     if(!native) throw new LedgerRecoveryRequired(raw);
     throw new Error('Stored ledger exceeds 30 MB.');
   }
-  const parsed=JSON.parse(raw);
-  try { return validateLedger(parsed); }
+  try { return validateLedger(JSON.parse(raw)); }
   catch { throw new LedgerRecoveryRequired(raw); }
 }
 export async function saveLedger(ledger:Ledger,generation:number) {
@@ -53,6 +52,7 @@ export async function recoverPreviousVault(passphrase:string,generation:number) 
 export async function lockVault(generation:number) { if(isTauri()) await invoke('lock_vault',{generation}); }
 export async function setVaultBiometric(enabled:boolean,generation:number) { await invoke('set_vault_biometric',{enabled,generation}); }
 export async function vaultActivity(generation:number) { if(isTauri()) await invoke('vault_activity',{generation}); }
+export async function exportRecoveryJson(data:string,generation:number) { return invoke<string>('export_recovery_json',{data,generation}); }
 
 export async function readUtf8File(file:File) {
   const bytes=await file.arrayBuffer();
