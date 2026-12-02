@@ -1,0 +1,1236 @@
+//! FinTS adapter isolated from the stable BANK-01 connector contract.
+//!
+//! Only the typed `fints-rs` dialog protocol is used. This module deliberately
+//! has no TAN submission, polling, payment, or ledger-writing path.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write as _,
+    future::{poll_fn, Future},
+    pin::pin,
+    sync::{LazyLock, Mutex},
+    time::Duration,
+};
+
+use chrono::{Datelike, NaiveDate};
+use fints::{Account, BalanceResult, BankParams, Dialog, FinTSError, New, TransactionResult};
+use rust_decimal::{prelude::ToPrimitive, Decimal};
+use sha2::{Digest, Sha256};
+use tracing::Dispatch;
+use zeroize::Zeroizing;
+
+use super::{
+    AccountId, BankAccount, BankConnector, BankId, BankTransaction, BookedBalance, Capabilities,
+    ConnectorError, CurrencyCode, DateRange, OpaqueId, TransactionId, TransientFailure,
+};
+
+const MAX_HISTORY_PAGES: usize = 100;
+const MAX_HISTORY_BYTES: usize = 5 * 1024 * 1024;
+const FINTS_OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
+static NOOP_DISPATCH: LazyLock<Dispatch> =
+    LazyLock::new(|| Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+
+fn no_op_dispatch() -> &'static Dispatch {
+    &NOOP_DISPATCH
+}
+
+async fn without_financial_tracing<F: Future>(future: F) -> F::Output {
+    let mut future = pin!(future);
+    poll_fn(|context| {
+        tracing::dispatcher::with_default(no_op_dispatch(), || future.as_mut().poll(context))
+    })
+    .await
+}
+
+async fn run_fints_operation<T, F: Future<Output = Result<T, ConnectorError>>>(
+    operation: impl FnOnce(tokio::time::Instant) -> F,
+) -> Result<T, ConnectorError> {
+    let deadline = tokio::time::Instant::now() + FINTS_OPERATION_TIMEOUT;
+    without_financial_tracing(operation(deadline)).await
+}
+
+struct CachedAccount {
+    account: Account,
+}
+
+/// Native FinTS connector configuration. The input PIN is held in Rust and sent only via TLS to the
+/// registry-resolved endpoint. It is never returned or included in a connector error. The
+/// upstream FinTS library retains transient PIN copies in ordinary `String` values.
+pub struct FinTsConnector {
+    bank_id: BankId,
+    endpoint: String,
+    blz: fints::Blz,
+    user_id: fints::UserId,
+    pin: Zeroizing<String>,
+    product_id: fints::ProductId,
+    accounts: Mutex<HashMap<AccountId, CachedAccount>>,
+}
+
+impl FinTsConnector {
+    /// Resolve the endpoint from the crate's bundled bank registry.
+    ///
+    /// Production requires a registered GeldApp FinTS product ID.
+    pub fn new(
+        blz: impl Into<String>,
+        user_id: impl Into<String>,
+        pin: impl Into<String>,
+        product_id: impl Into<String>,
+    ) -> Result<Self, ConnectorError> {
+        let blz = blz.into();
+        let bank = fints::bank_by_blz(&blz).ok_or(ConnectorError::RequestFailure)?;
+        let endpoint =
+            url::Url::parse(bank.url.as_str()).map_err(|_| ConnectorError::RequestFailure)?;
+        if endpoint.scheme() != "https"
+            || endpoint.host_str().is_none()
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+        {
+            return Err(ConnectorError::RequestFailure);
+        }
+        let product_id = product_id.into();
+        if product_id.trim().is_empty() {
+            return Err(ConnectorError::RequestFailure);
+        }
+        let canonical_blz = bank.blz.as_str().to_owned();
+        Ok(Self {
+            bank_id: BankId(format!("fints:{canonical_blz}")),
+            endpoint: bank.url.as_str().to_owned(),
+            blz: bank.blz,
+            user_id: fints::UserId::new(user_id),
+            pin: Zeroizing::new(pin.into()),
+            product_id: fints::ProductId::new(product_id),
+            accounts: Mutex::new(HashMap::new()),
+        })
+    }
+
+    async fn open_dialog(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(Dialog<fints::Open>, fints::Response), ConnectorError> {
+        let pin = fints::Pin::new(self.pin.to_string());
+        let new = Dialog::<New>::new(
+            &self.endpoint,
+            &self.blz,
+            &self.user_id,
+            &pin,
+            &self.product_id,
+        )
+        .map_err(map_fints_error)?
+        .with_deadline(deadline);
+        let (synced, sync_response) = new.sync().await.map_err(map_fints_error)?;
+        if sync_response.needs_tan() {
+            let _ = synced.end().await;
+            return Err(ConnectorError::AuthenticationFailure);
+        }
+        let (params, system_id) = synced.end().await.map_err(map_fints_error)?;
+
+        let pin = fints::Pin::new(self.pin.to_string());
+        let new = Dialog::<New>::new(
+            &self.endpoint,
+            &self.blz,
+            &self.user_id,
+            &pin,
+            &self.product_id,
+        )
+        .map_err(map_fints_error)?
+        .with_deadline(deadline)
+        .with_params(&params)
+        .with_system_id(&system_id);
+        let (open, init_response) = new.init_no_tan().await.map_err(map_fints_error)?;
+        if init_response.needs_tan() {
+            let _ = open.end().await;
+            return Err(ConnectorError::AuthenticationFailure);
+        }
+        Ok((open, init_response))
+    }
+
+    fn account(&self, id: &AccountId) -> Result<Account, ConnectorError> {
+        self.accounts
+            .lock()
+            .map_err(|_| ConnectorError::OtherFailure)?
+            .get(id)
+            .map(|cached| cached.account.clone())
+            .ok_or(ConnectorError::UnknownAccount)
+    }
+}
+
+impl BankConnector for FinTsConnector {
+    fn bank_id(&self) -> &BankId {
+        &self.bank_id
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            account_discovery: true,
+            booked_balance: true,
+            transaction_history: true,
+        }
+    }
+
+    async fn discover_accounts(&self) -> Result<Vec<BankAccount>, ConnectorError> {
+        run_fints_operation(|deadline| async move {
+            let (open, _) = self.open_dialog(deadline).await?;
+            // HIUPD contains each account's bank code. Prefer that validated BLZ,
+            // with the German IBAN BLZ as fallback, over the login bank's BIC.
+            let discovered = open.bank_params().accounts_from_upd.clone();
+            let operation = (|| -> Result<_, ConnectorError> {
+                let mut result = Vec::with_capacity(discovered.len());
+                let mut cached = HashMap::with_capacity(discovered.len());
+
+                for source in discovered {
+                    let iban = source.iban.as_str();
+                    let bic = account_bic(source.blz.as_str(), iban)
+                        .ok_or(ConnectorError::OtherFailure)?;
+                    let currency = source.currency.as_ref().map(|value| value.as_str());
+                    if iban.is_empty() || currency != Some("EUR") {
+                        return Err(ConnectorError::OtherFailure);
+                    }
+                    let account = Account::new(iban, bic).map_err(map_fints_error)?;
+                    let id = account_id(&self.bank_id, iban);
+                    let display_name = source
+                        .product_name
+                        .filter(|name| !name.trim().is_empty())
+                        .or(source.owner.filter(|name| !name.trim().is_empty()))
+                        .unwrap_or_else(|| "FinTS account".to_owned());
+                    if cached
+                        .insert(id.clone(), CachedAccount { account })
+                        .is_some()
+                    {
+                        return Err(ConnectorError::OtherFailure);
+                    }
+                    result.push(BankAccount {
+                        id,
+                        name: display_name,
+                        currency: CurrencyCode("EUR".to_owned()),
+                    });
+                }
+                Ok((result, cached))
+            })();
+            let (result, cached) = finish_dialog(operation, open).await?;
+            *self
+                .accounts
+                .lock()
+                .map_err(|_| ConnectorError::OtherFailure)? = cached;
+            Ok(result)
+        })
+        .await
+    }
+
+    async fn booked_balance(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<BookedBalance, ConnectorError> {
+        run_fints_operation(|deadline| async move {
+            let account = self.account(account_id)?;
+            let (mut dialog, _) = self.open_dialog(deadline).await?;
+            let result = if !operation_supports_segment_version(dialog.bank_params(), "HKSAL") {
+                Err(ConnectorError::RequestFailure)
+            } else if !operation_is_pin_only(dialog.bank_params(), "HKSAL") {
+                Err(ConnectorError::AuthenticationFailure)
+            } else {
+                match dialog.balance(&account).await {
+                    Ok(BalanceResult::Success(balance)) if balance.currency.as_str() == "EUR" => {
+                        decimal_minor_units(balance.amount).map(|minor_units| BookedBalance {
+                            minor_units,
+                            currency: CurrencyCode("EUR".to_owned()),
+                        })
+                    }
+                    Ok(BalanceResult::Success(_)) | Ok(BalanceResult::Empty) => {
+                        Err(ConnectorError::OtherFailure)
+                    }
+                    Ok(BalanceResult::NeedTan(_)) => Err(ConnectorError::AuthenticationFailure),
+                    Err(error) => Err(map_fints_error(error)),
+                }
+            };
+            finish_dialog(result, dialog).await
+        })
+        .await
+    }
+
+    async fn transaction_history(
+        &self,
+        account_id: &AccountId,
+        range: DateRange,
+    ) -> Result<Vec<BankTransaction>, ConnectorError> {
+        run_fints_operation(|deadline| async move {
+            let account = self.account(account_id)?;
+            let (mut dialog, _) = self.open_dialog(deadline).await?;
+            let result = async {
+                if !operation_supports_segment_version(dialog.bank_params(), "HKKAZ") {
+                    return Err(ConnectorError::RequestFailure);
+                }
+                if !operation_is_pin_only(dialog.bank_params(), "HKKAZ") {
+                    return Err(ConnectorError::AuthenticationFailure);
+                }
+                let mut touchdown = None;
+                let mut seen_touchdowns = HashSet::new();
+                let mut booked = Vec::new();
+                let mut finished = false;
+                for _ in 0..MAX_HISTORY_PAGES {
+                    match dialog
+                        .transactions(&account, range.from, range.through, touchdown.as_ref())
+                        .await
+                        .map_err(map_fints_error)?
+                    {
+                        TransactionResult::NeedTan(_) => {
+                            return Err(ConnectorError::AuthenticationFailure);
+                        }
+                        TransactionResult::Success(page) => {
+                            append_booked_page(&mut booked, &page.booked.0)?;
+                            touchdown = page.touchdown;
+                            let Some(next) = touchdown.as_ref() else {
+                                finished = true;
+                                break;
+                            };
+                            if !seen_touchdowns.insert(next.as_str().to_owned()) {
+                                return Err(ConnectorError::OtherFailure);
+                            }
+                        }
+                    }
+                }
+                if !finished {
+                    return Err(ConnectorError::OtherFailure);
+                }
+                validate_mt940_account(&booked, &account)?;
+                booked_transactions_in_range(account_id, &booked, range)
+            }
+            .await;
+            finish_dialog(result, dialog).await
+        })
+        .await
+    }
+}
+
+fn account_id(bank_id: &BankId, iban: &str) -> AccountId {
+    let mut hash = Sha256::new();
+    hash.update(bank_id.0.as_bytes());
+    hash.update([0]);
+    hash.update(iban.as_bytes());
+    OpaqueId(hex_digest(hash.finalize()))
+}
+
+fn transaction_id(account_id: &AccountId, provider_reference: &str) -> TransactionId {
+    let mut hash = Sha256::new();
+    hash.update(account_id.0.as_bytes());
+    hash.update([0]);
+    hash.update(provider_reference.as_bytes());
+    OpaqueId(hex_digest(hash.finalize()))
+}
+
+fn hex_digest(digest: impl AsRef<[u8]>) -> String {
+    let mut encoded = String::with_capacity(digest.as_ref().len() * 2);
+    for byte in digest.as_ref() {
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
+}
+
+fn decimal_minor_units(amount: Decimal) -> Result<i64, ConnectorError> {
+    amount
+        .checked_mul(Decimal::from(100))
+        .and_then(|minor| {
+            let whole = minor.to_i64()?;
+            (Decimal::from(whole) == minor).then_some(whole)
+        })
+        .ok_or(ConnectorError::OtherFailure)
+}
+
+fn append_booked_page(aggregate: &mut Vec<u8>, page: &[u8]) -> Result<(), ConnectorError> {
+    let new_len = aggregate
+        .len()
+        .checked_add(page.len())
+        .filter(|length| *length <= MAX_HISTORY_BYTES)
+        .ok_or(ConnectorError::OtherFailure)?;
+    aggregate.reserve(new_len - aggregate.len());
+    aggregate.extend_from_slice(page);
+    Ok(())
+}
+// Tag 25 may contain the IBAN, or the German bank code and account number.
+// The latter is verifiable only for a German IBAN with an unambiguous BBAN.
+fn validate_mt940_account(data: &[u8], account: &Account) -> Result<(), ConnectorError> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    let (text, _, errors) = encoding_rs::WINDOWS_1252.decode(data);
+    if errors {
+        return Err(ConnectorError::OtherFailure);
+    }
+    let iban = account.iban();
+    let mut references = 0;
+    let mut statements = 0;
+    for line in text.lines() {
+        if line.starts_with(":20:") {
+            statements += 1;
+        }
+        if let Some(value) = line.strip_prefix(":25:") {
+            references += 1;
+            let matches_iban = value == iban;
+            let matches_bban = iban.len() == 22
+                && iban.starts_with("DE")
+                && iban.as_bytes()[2..].iter().all(u8::is_ascii_digit)
+                && value.split_once('/').is_some_and(|(bank, number)| {
+                    bank == &iban[4..12]
+                        && !number.is_empty()
+                        && number.len() <= 10
+                        && number.bytes().all(|byte| byte.is_ascii_digit())
+                        && number.trim_start_matches('0') == iban[12..].trim_start_matches('0')
+                });
+            if !matches_iban && !matches_bban {
+                return Err(ConnectorError::OtherFailure);
+            }
+        }
+    }
+    if references == 0 || references != statements {
+        return Err(ConnectorError::OtherFailure);
+    }
+    Ok(())
+}
+
+fn booked_transactions_in_range(
+    account_id: &AccountId,
+    data: &[u8],
+    range: DateRange,
+) -> Result<Vec<BankTransaction>, ConnectorError> {
+    let mut transactions = parse_booked_transactions(account_id, data)?;
+    transactions.retain(|transaction| {
+        transaction.booked_on >= range.from && transaction.booked_on <= range.through
+    });
+    Ok(transactions)
+}
+
+fn parse_booked_transactions(
+    account_id: &AccountId,
+    data: &[u8],
+) -> Result<Vec<BankTransaction>, ConnectorError> {
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (text, _, had_errors) = encoding_rs::WINDOWS_1252.decode(data);
+    if had_errors {
+        return Err(ConnectorError::OtherFailure);
+    }
+    let mut cleaned = String::with_capacity(text.len());
+    for line in text.lines() {
+        let content = line.trim();
+        if content.is_empty() || content == "-" || content == "--" {
+            continue;
+        }
+        cleaned.push_str(line);
+        cleaned.push_str("\r\n");
+    }
+    let entry_dates = mt940_entry_dates(&cleaned)?;
+    let parser_input = mt940_parser_input(&cleaned)?;
+    let statements = mt940::parse_mt940(&parser_input).map_err(|_| ConnectorError::OtherFailure)?;
+    let mut entry_dates = entry_dates.into_iter();
+    let mut transactions = Vec::new();
+    let mut ids = HashSet::new();
+
+    for statement in statements {
+        if statement.opening_balance.iso_currency_code != "EUR"
+            || statement.closing_balance.iso_currency_code != "EUR"
+        {
+            return Err(ConnectorError::OtherFailure);
+        }
+        for mut entry in statement.statement_lines {
+            entry.entry_date = entry_dates.next().ok_or(ConnectorError::OtherFailure)?;
+            let bank_ref = entry.bank_ref.as_deref().unwrap_or_default();
+            if bank_ref.trim().is_empty() {
+                return Err(ConnectorError::OtherFailure);
+            }
+            let id = transaction_id(account_id, bank_ref);
+            if !ids.insert(id.clone()) {
+                return Err(ConnectorError::OtherFailure);
+            }
+            let signed_amount = match entry.ext_debit_credit_indicator {
+                mt940::ExtDebitOrCredit::Debit | mt940::ExtDebitOrCredit::ReverseDebit => {
+                    -entry.amount
+                }
+                mt940::ExtDebitOrCredit::Credit | mt940::ExtDebitOrCredit::ReverseCredit => {
+                    entry.amount
+                }
+            };
+            let amount_minor_units =
+                decimal_minor_units(signed_amount).map_err(|_| ConnectorError::OtherFailure)?;
+            let mut description_parts = Vec::new();
+            match entry.information_to_account_owner {
+                Some(mt940::InformationToAccountOwner::Structured {
+                    purpose,
+                    posting_text,
+                    applicant_name,
+                    ..
+                }) => {
+                    description_parts.extend([purpose, posting_text, applicant_name]);
+                }
+                Some(mt940::InformationToAccountOwner::Plain(text)) => {
+                    description_parts.push(Some(text));
+                }
+                None => {}
+            }
+            let description = description_parts
+                .into_iter()
+                .flatten()
+                .map(|part| part.trim().to_owned())
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+
+            transactions.push(BankTransaction {
+                id,
+                booked_on: entry.entry_date.unwrap_or(entry.value_date),
+                amount_minor_units,
+                currency: CurrencyCode("EUR".to_owned()),
+                description,
+            });
+        }
+    }
+    if entry_dates.next().is_some() {
+        return Err(ConnectorError::OtherFailure);
+    }
+    Ok(transactions)
+}
+
+fn mt940_entry_dates(text: &str) -> Result<Vec<Option<NaiveDate>>, ConnectorError> {
+    let mut entry_dates = Vec::new();
+    for line in text.lines() {
+        let Some(field) = line.strip_prefix(":61:") else {
+            continue;
+        };
+        let bytes = field.as_bytes();
+        if bytes.len() < 6 {
+            return Err(ConnectorError::OtherFailure);
+        }
+        let value_date = parse_mt940_short_date(&bytes[..6])?;
+        let rest = &bytes[6..];
+        let entry_date = if rest.len() >= 4 && rest[..4].iter().all(|byte| byte.is_ascii_digit()) {
+            let month = u32::from(rest[0] - b'0') * 10 + u32::from(rest[1] - b'0');
+            let day = u32::from(rest[2] - b'0') * 10 + u32::from(rest[3] - b'0');
+            Some(nearest_entry_date(value_date, month, day)?)
+        } else {
+            None
+        };
+        if let Some((_, reference)) = field.split_once("//") {
+            let provider_reference = reference
+                .as_bytes()
+                .get(..16)
+                .unwrap_or(reference.as_bytes());
+            if provider_reference.trim_ascii() != provider_reference {
+                return Err(ConnectorError::OtherFailure);
+            }
+        }
+        entry_dates.push(entry_date);
+    }
+    Ok(entry_dates)
+}
+fn mt940_parser_input(text: &str) -> Result<String, ConnectorError> {
+    let mut parser_input = String::with_capacity(text.len());
+    for line in text.lines() {
+        if let Some(field) = line.strip_prefix(":61:") {
+            let bytes = field.as_bytes();
+            if bytes.len() < 6 || !bytes[..6].iter().all(u8::is_ascii_digit) {
+                return Err(ConnectorError::OtherFailure);
+            }
+            parser_input.push_str(":61:");
+            parser_input.push_str(&field[..6]);
+            if bytes
+                .get(6..10)
+                .is_some_and(|date| date.iter().all(u8::is_ascii_digit))
+            {
+                parser_input.push_str(&field[2..6]);
+                parser_input.push_str(&field[10..]);
+            } else {
+                parser_input.push_str(&field[6..]);
+            }
+        } else {
+            parser_input.push_str(line);
+        }
+        parser_input.push_str("\r\n");
+    }
+    Ok(parser_input)
+}
+
+fn account_bic(account_blz: &str, iban: &str) -> Option<&'static str> {
+    if account_blz.len() == 8 && account_blz.bytes().all(|byte| byte.is_ascii_digit()) {
+        if let Some(bic) = fints::banks::bic_by_blz(account_blz) {
+            return Some(bic);
+        }
+    }
+    if iban.starts_with("DE")
+        && iban.len() >= 12
+        && iban.as_bytes()[4..12].iter().all(u8::is_ascii_digit)
+    {
+        return fints::banks::bic_by_blz(&iban[4..12]);
+    }
+    None
+}
+
+fn parse_mt940_short_date(bytes: &[u8]) -> Result<NaiveDate, ConnectorError> {
+    if bytes.len() != 6 || !bytes.iter().all(|byte| byte.is_ascii_digit()) {
+        return Err(ConnectorError::OtherFailure);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| ConnectorError::OtherFailure)?;
+    NaiveDate::parse_from_str(text, "%y%m%d").map_err(|_| ConnectorError::OtherFailure)
+}
+
+fn nearest_entry_date(
+    value_date: NaiveDate,
+    month: u32,
+    day: u32,
+) -> Result<NaiveDate, ConnectorError> {
+    let mut nearest = None;
+    let mut ambiguous = false;
+    for year in [
+        value_date.year() - 1,
+        value_date.year(),
+        value_date.year() + 1,
+    ] {
+        let Some(candidate) = NaiveDate::from_ymd_opt(year, month, day) else {
+            continue;
+        };
+        let distance = (candidate - value_date).num_days().abs();
+        match nearest {
+            Some((best_distance, _)) if distance > best_distance => {}
+            Some((best_distance, _)) if distance == best_distance => ambiguous = true,
+            _ => {
+                nearest = Some((distance, candidate));
+                ambiguous = false;
+            }
+        }
+    }
+    if ambiguous {
+        return Err(ConnectorError::OtherFailure);
+    }
+    nearest
+        .map(|(_, date)| date)
+        .ok_or(ConnectorError::OtherFailure)
+}
+
+fn operation_supports_segment_version(params: &BankParams, segment: &str) -> bool {
+    let parameter_segment = match segment {
+        "HKSAL" => "HISALS",
+        "HKKAZ" => "HIKAZS",
+        _ => return false,
+    };
+    params
+        .explicitly_supported_version(parameter_segment, 7)
+        .is_some_and(|version| version >= 7)
+}
+
+fn operation_is_pin_only(params: &BankParams, segment: &str) -> bool {
+    !params.needs_tan(&fints::SegmentType::new(segment))
+}
+
+async fn finish_dialog<T>(
+    operation: Result<T, ConnectorError>,
+    dialog: Dialog<fints::Open>,
+) -> Result<T, ConnectorError> {
+    let end_result = dialog.end().await.map_err(map_fints_error);
+    match operation {
+        Err(error) => {
+            let _ = end_result;
+            Err(error)
+        }
+        Ok(value) => {
+            end_result?;
+            Ok(value)
+        }
+    }
+}
+
+fn map_fints_error(error: FinTSError) -> ConnectorError {
+    match error {
+        FinTSError::Auth(_) | FinTSError::PinWrong | FinTSError::AccountLocked => {
+            ConnectorError::AuthenticationFailure
+        }
+        FinTSError::Timeout => ConnectorError::Transient(TransientFailure::Timeout),
+        FinTSError::Http { status: 429, .. } => ConnectorError::RateLimited,
+        FinTSError::Http {
+            status: 401 | 403, ..
+        } => ConnectorError::AuthenticationFailure,
+        FinTSError::Http {
+            status: 502..=504, ..
+        } => ConnectorError::Transient(TransientFailure::TransportUnavailable),
+        FinTSError::TanRequired | FinTSError::TanRejected(_) | FinTSError::TanTimeout => {
+            ConnectorError::AuthenticationFailure
+        }
+        // Upstream Transport also wraps response decoding failures and erases
+        // the HTTP transport details, so it is not safely retryable.
+        _ => ConnectorError::RequestFailure,
+    }
+}
+
+#[cfg(test)]
+mod fints_rs_adapter_tests {
+    use super::*;
+    struct CountingSubscriber(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl tracing::Subscriber for CountingSubscriber {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, _: &tracing::Event<'_>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn tracing_suppression_is_applied_per_future_poll() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Waker};
+
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let dispatch = Dispatch::new(CountingSubscriber(count.clone()));
+        let mut polls = 0;
+        let mut context = Context::from_waker(Waker::noop());
+        let inner = poll_fn(|cx| {
+            polls += 1;
+            tracing::info!("sensitive connector event");
+            if polls == 1 {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        });
+        let mut protected = pin!(without_financial_tracing(inner));
+
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::info!("visible before connector scope");
+            assert!(matches!(
+                protected.as_mut().poll(&mut context),
+                Poll::Pending
+            ));
+            tracing::info!("visible between connector polls");
+            assert!(matches!(
+                protected.as_mut().poll(&mut context),
+                Poll::Ready(())
+            ));
+            tracing::info!("visible after connector scope");
+        });
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn transport_failure_classification_is_conservative() {
+        assert_eq!(
+            map_fints_error(FinTSError::Transport("response decode failed".to_owned())),
+            ConnectorError::RequestFailure
+        );
+    }
+
+    struct MockServer(std::process::Child);
+
+    impl Drop for MockServer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn connector_with_mock(pin: &str) -> (FinTsConnector, MockServer) {
+        connector_with_scenario(pin, "")
+    }
+
+    fn connector_with_scenario(pin: &str, scenario: &str) -> (FinTsConnector, MockServer) {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("vendor/fints-rs/tests/mock_server.py");
+        let mut child = Command::new("python3")
+            .arg(script)
+            .arg("0")
+            .arg(scenario)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        let port: u16 = ready
+            .trim()
+            .strip_prefix("READY:")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut connector = FinTsConnector::new("10010010", "test1", pin, "test-product").unwrap();
+        connector.endpoint = format!("http://127.0.0.1:{port}/");
+        (connector, MockServer(child))
+    }
+
+    #[tokio::test]
+    async fn mock_invalid_pin_is_an_authentication_failure() {
+        let (connector, _server) = connector_with_mock("wrong-pin");
+        assert_eq!(
+            connector.discover_accounts().await,
+            Err(ConnectorError::AuthenticationFailure)
+        );
+    }
+
+    #[tokio::test]
+    async fn bank_authentication_missing_is_an_authentication_failure() {
+        let (connector, _server) = connector_with_scenario("1234", "authentication_missing");
+        assert_eq!(
+            connector.discover_accounts().await,
+            Err(ConnectorError::AuthenticationFailure)
+        );
+    }
+
+    #[tokio::test]
+    async fn connector_rejects_unverifiable_balance_and_excess_precision() {
+        for scenario in ["", "wrong_balance_account", "excess_precision"] {
+            let (connector, _server) = connector_with_scenario("1234", scenario);
+            let id = test_account_id();
+            connector.accounts.lock().unwrap().insert(
+                id.clone(),
+                CachedAccount {
+                    account: Account::new("DE11123456780000000001", "GENODE23X42").unwrap(),
+                },
+            );
+            let result = connector.booked_balance(&id).await;
+            if scenario.is_empty() {
+                assert_eq!(result.unwrap().minor_units, 152342);
+            } else {
+                assert!(result.is_err(), "{scenario}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn connector_rejects_untrusted_status_and_outer_segments() {
+        for scenario in [
+            "",
+            "unknown_global_status",
+            "unknown_segment_status",
+            "outer_business",
+            "outer_status",
+        ] {
+            let (connector, _server) = connector_with_scenario("1234", scenario);
+            let id = test_account_id();
+            connector.accounts.lock().unwrap().insert(
+                id.clone(),
+                CachedAccount {
+                    account: Account::new("DE11123456780000000001", "GENODE23X42").unwrap(),
+                },
+            );
+            let result = connector.booked_balance(&id).await;
+            if scenario.is_empty() {
+                assert_eq!(result.unwrap().minor_units, 152342);
+            } else {
+                assert_eq!(result, Err(ConnectorError::RequestFailure), "{scenario}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn connector_rejects_non_eur_closing_balance_in_later_statement() {
+        let (connector, _server) = connector_with_scenario("1234", "non_eur_closing");
+        let id = test_account_id();
+        connector.accounts.lock().unwrap().insert(
+            id.clone(),
+            CachedAccount {
+                account: Account::new("DE11123456780000000001", "GENODE23X42").unwrap(),
+            },
+        );
+        let date = NaiveDate::from_ymd_opt(2015, 3, 1).unwrap();
+        assert_eq!(
+            connector
+                .transaction_history(&id, DateRange::new(date, date))
+                .await,
+            Err(ConnectorError::OtherFailure)
+        );
+    }
+
+    #[tokio::test]
+    async fn connector_rejects_malformed_discovery() {
+        for scenario in ["malformed_upd", "missing_account_number"] {
+            let (connector, _server) = connector_with_scenario("1234", scenario);
+            assert!(connector.discover_accounts().await.is_err(), "{scenario}");
+        }
+    }
+
+    #[tokio::test]
+    async fn connector_filters_bank_history_by_inclusive_booking_date() {
+        let (connector, _server) = connector_with_mock("1234");
+        let id = test_account_id();
+        connector.accounts.lock().unwrap().insert(
+            id.clone(),
+            CachedAccount {
+                account: Account::new("DE11123456780000000001", "GENODE23X42").unwrap(),
+            },
+        );
+        let date = NaiveDate::from_ymd_opt(2015, 3, 1).unwrap();
+        let rows = connector
+            .transaction_history(&id, DateRange::new(date, date))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.booked_on == date));
+    }
+
+    #[tokio::test]
+    async fn connector_rejects_history_for_another_account() {
+        let (connector, _server) = connector_with_mock("1234");
+        let id = test_account_id();
+        connector.accounts.lock().unwrap().insert(
+            id.clone(),
+            CachedAccount {
+                account: Account::new("DE11123456780000000002", "GENODE23X42").unwrap(),
+            },
+        );
+        let date = NaiveDate::from_ymd_opt(2015, 3, 1).unwrap();
+        assert_eq!(
+            connector
+                .transaction_history(&id, DateRange::new(date, date))
+                .await,
+            Err(ConnectorError::OtherFailure)
+        );
+    }
+
+    #[test]
+    fn statement_account_identity_must_match_every_statement() {
+        let account = Account::new("DE11123456780000000001", "GENODE23X42").unwrap();
+        for value in [
+            "DE11123456780000000001",
+            "12345678/1",
+            "12345678/0000000001",
+        ] {
+            let data = format!(":20:REF\r\n:25:{value}\r\n");
+            assert_eq!(validate_mt940_account(data.as_bytes(), &account), Ok(()));
+        }
+        for value in [
+            "12345678/2",
+            "87654321/1",
+            "1",
+            "DE11123456780000000002",
+            "",
+        ] {
+            let data = format!(":20:REF\r\n:25:{value}\r\n");
+            assert_eq!(
+                validate_mt940_account(data.as_bytes(), &account),
+                Err(ConnectorError::OtherFailure)
+            );
+        }
+        assert_eq!(
+            validate_mt940_account(
+                b":20:ONE\r\n:25:12345678/1\r\n:20:TWO\r\n:25:12345678/2\r\n",
+                &account
+            ),
+            Err(ConnectorError::OtherFailure)
+        );
+        assert_eq!(
+            validate_mt940_account(b":20:REF\r\n", &account),
+            Err(ConnectorError::OtherFailure)
+        );
+    }
+
+    fn test_account_id() -> AccountId {
+        OpaqueId("test-account".to_owned())
+    }
+
+    #[test]
+    fn account_identity_is_stable_and_does_not_expose_iban() {
+        let bank = BankId("fints:12345678".to_owned());
+        let first = account_id(&bank, "DE111234567800000001");
+        assert_eq!(first, account_id(&bank, "DE111234567800000001"));
+        assert_ne!(first, account_id(&bank, "DE111234567800000002"));
+        assert!(!first.0.contains("DE111234567800000001"));
+    }
+
+    #[test]
+    fn parses_booked_mt940_debits_and_credits_as_eur_minor_units() {
+        let mt940 = b":20:3996-11-11111111\r\n\
+:25:DABADKKK/111111-11111111\r\n\
+:28C:00001/001\r\n\
+:60F:C090924EUR54484,04\r\n\
+:61:0909251001DR583,92NMSC1110030403010139//1234\r\n\
+:86:Groceries\r\n\
+:61:091001C5,00NMSC12346//BANK-2\r\n\
+:86:Refund\r\n\
+:62F:C091001EUR53895,12\r\n";
+
+        let result = parse_booked_transactions(&test_account_id(), mt940).unwrap();
+        assert_eq!(result.len(), 2);
+        assert_eq!(
+            result[0].booked_on,
+            NaiveDate::from_ymd_opt(2009, 10, 1).unwrap()
+        );
+        assert_eq!(result[0].amount_minor_units, -58392);
+        assert_eq!(result[0].description, "Groceries");
+        assert_eq!(result[1].amount_minor_units, 500);
+        assert_eq!(
+            result[1].booked_on,
+            NaiveDate::from_ymd_opt(2009, 10, 1).unwrap()
+        );
+        assert_ne!(result[0].id, result[1].id);
+    }
+
+    #[test]
+    fn history_enforces_inclusive_booking_dates() {
+        let mt940 = b":20:REF\r\n\
+:25:12345678/12345678\r\n\
+:28C:1\r\n\
+:60F:C240101EUR100,00\r\n\
+:61:2401010101D1,00NMSCREF//BEFORE\r\n\
+:61:2401010102D1,00NMSCREF//FIRST\r\n\
+:61:2401030103D1,00NMSCREF//LAST\r\n\
+:61:2401040104D1,00NMSCREF//AFTER\r\n\
+:62F:C240104EUR96,00\r\n";
+        let date = |day| NaiveDate::from_ymd_opt(2024, 1, day).unwrap();
+        let selected = booked_transactions_in_range(
+            &test_account_id(),
+            mt940,
+            DateRange::new(date(2), date(3)),
+        )
+        .unwrap();
+        assert_eq!(
+            selected.iter().map(|row| row.booked_on).collect::<Vec<_>>(),
+            vec![date(2), date(3)]
+        );
+        let single = booked_transactions_in_range(
+            &test_account_id(),
+            mt940,
+            DateRange::new(date(2), date(2)),
+        )
+        .unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].booked_on, date(2));
+    }
+
+    #[test]
+    fn rejects_missing_or_duplicate_provider_references_and_invalid_amounts() {
+        assert_eq!(decimal_minor_units(Decimal::new(1234, 2)), Ok(1234));
+        assert_eq!(
+            decimal_minor_units(Decimal::new(1, 3)),
+            Err(ConnectorError::OtherFailure)
+        );
+
+        let without_reference = b":20:3996-11-11111111\r\n\
+:25:DABADKKK/111111-11111111\r\n\
+:28C:00001/001\r\n\
+:60F:C090924EUR54484,04\r\n\
+:61:0909250925D12,34NMSCNONREF\r\n\
+:62F:C090925EUR54471,70\r\n";
+        assert_eq!(
+            parse_booked_transactions(&test_account_id(), without_reference),
+            Err(ConnectorError::OtherFailure)
+        );
+
+        let duplicate_reference = b":20:3996-11-11111111\r\n\
+:25:DABADKKK/111111-11111111\r\n\
+:28C:00001/001\r\n\
+:60F:C090924EUR54484,04\r\n\
+            :61:0909250925D12,34NMSCREF1//SAME\r\n\
+            :61:0909260926D12,34NMSCREF2//SAME\r\n\
+:62F:C090926EUR54459,36\r\n";
+        assert_eq!(
+            parse_booked_transactions(&test_account_id(), duplicate_reference),
+            Err(ConnectorError::OtherFailure)
+        );
+    }
+
+    #[test]
+    fn concatenates_history_pages_without_inserting_bytes() {
+        let first_page = b":20:3996-11-11111111\r\n\
+:25:DABADKKK/111111-11111111\r\n\
+:28C:00001/001\r\n\
+:60F:C240929EUR100,00\r\n\
+:61:240930D1,00NMSCREFERENCE//BANK-";
+        let second_page = b"REF-001\r\n:62F:C240930EUR99,00\r\n";
+        let complete = b":20:3996-11-11111111\r\n\
+:25:DABADKKK/111111-11111111\r\n\
+:28C:00001/001\r\n\
+:60F:C240929EUR100,00\r\n\
+:61:240930D1,00NMSCREFERENCE//BANK-REF-001\r\n\
+:62F:C240930EUR99,00\r\n";
+
+        let mut paginated = Vec::new();
+        append_booked_page(&mut paginated, first_page).unwrap();
+        append_booked_page(&mut paginated, second_page).unwrap();
+        let parsed_pages = parse_booked_transactions(&test_account_id(), &paginated).unwrap();
+        let parsed_whole = parse_booked_transactions(&test_account_id(), complete).unwrap();
+        assert_eq!(parsed_pages.len(), 1);
+        assert_eq!(parsed_pages[0].id, parsed_whole[0].id);
+    }
+
+    #[test]
+    fn rejects_history_aggregate_over_limit() {
+        let mut aggregate = vec![0; MAX_HISTORY_BYTES];
+        assert_eq!(
+            append_booked_page(&mut aggregate, b"x"),
+            Err(ConnectorError::OtherFailure)
+        );
+    }
+
+    #[test]
+    fn fixes_year_boundary_and_reversal_amounts_and_rejects_invalid_dates() {
+        let mt940 = b":20:3996-11-11111111\r\n\
+:25:DABADKKK/111111-11111111\r\n\
+:28C:00001/001\r\n\
+:60F:C241230EUR100,00\r\n\
+:61:2412310101D1,00NMSCREF//YEAR-END\r\n\
+:61:241231RC2,00NMSCREF//REV-DEBIT\r\n\
+:61:241231RD3,00NMSCREF//REV-CREDIT\r\n\
+:62F:C250101EUR100,00\r\n";
+        let result = parse_booked_transactions(&test_account_id(), mt940).unwrap();
+        assert_eq!(
+            result[0].booked_on,
+            NaiveDate::from_ymd_opt(2025, 1, 1).unwrap()
+        );
+        assert_eq!(result[0].amount_minor_units, -100);
+        assert_eq!(result[1].amount_minor_units, -200);
+        assert_eq!(result[2].amount_minor_units, 300);
+
+        let invalid_date = std::str::from_utf8(mt940)
+            .unwrap()
+            .replace(":61:2412310101", ":61:2402300101");
+        assert_eq!(
+            parse_booked_transactions(&test_account_id(), invalid_date.as_bytes()),
+            Err(ConnectorError::OtherFailure)
+        );
+    }
+
+    #[test]
+    fn february_29_entry_date_is_parsed_without_upstream_panic() {
+        let mt940 = b":20:3996-11-11111111\r\n\
+:25:DABADKKK/111111-11111111\r\n\
+:28C:00001/001\r\n\
+:60F:C241230EUR100,00\r\n\
+:61:2412310229D1,00NMSCREF//LEAP\r\n\
+:62F:C241231EUR99,00\r\n";
+        let result = parse_booked_transactions(&test_account_id(), mt940).unwrap();
+        assert_eq!(
+            result[0].booked_on,
+            NaiveDate::from_ymd_opt(2024, 2, 29).unwrap()
+        );
+    }
+
+    #[test]
+    fn rejects_provider_references_that_would_be_trimmed() {
+        let mt940 = b":20:3996-11-11111111\r\n\
+:25:DABADKKK/111111-11111111\r\n\
+:28C:00001/001\r\n\
+:60F:C240929EUR100,00\r\n\
+:61:240930D1,00NMSCREFERENCE//BANKREF \r\n\
+:62F:C240930EUR99,00\r\n";
+        assert_eq!(
+            parse_booked_transactions(&test_account_id(), mt940),
+            Err(ConnectorError::OtherFailure)
+        );
+    }
+
+    #[test]
+    fn account_bic_uses_validated_account_bank_code() {
+        let login_bank = fints::bank_by_blz("10010010").unwrap();
+        let account_bank = fints::bank_by_blz("12030000").unwrap();
+        assert_ne!(login_bank.bic.as_str(), account_bank.bic.as_str());
+        let iban_with_login_bank = "DE00100100100000000000";
+        assert_eq!(
+            account_bic("12030000", iban_with_login_bank),
+            Some(account_bank.bic.as_str())
+        );
+        assert_eq!(
+            account_bic("", iban_with_login_bank),
+            Some(login_bank.bic.as_str())
+        );
+        assert_eq!(
+            account_bic("99999999", iban_with_login_bank),
+            Some(login_bank.bic.as_str())
+        );
+        assert_eq!(account_bic("", "GB29NWBK60161331926819"), None);
+    }
+
+    #[test]
+    fn rejects_lossy_reference_characters() {
+        let mt940 = b":20:3996-11-11111111\r\n\
+:25:DABADKKK/111111-11111111\r\n\
+:28C:00001/001\r\n\
+:60F:C240929EUR100,00\r\n\
+:61:240930D1,00NMSCREFERENCE//A!B\r\n\
+:62F:C240930EUR99,00\r\n";
+        assert_eq!(
+            parse_booked_transactions(&test_account_id(), mt940),
+            Err(ConnectorError::OtherFailure)
+        );
+    }
+
+    #[test]
+    fn bank_identity_is_namespaced_and_registry_endpoint_is_required() {
+        let first = FinTsConnector::new("10010010", "user", "pin", "registered-id").unwrap();
+        let second = FinTsConnector::new("12030000", "user", "pin", "registered-id").unwrap();
+        assert_ne!(first.bank_id(), second.bank_id());
+        assert!(matches!(
+            FinTsConnector::new("unknown", "user", "pin", "id"),
+            Err(ConnectorError::RequestFailure)
+        ));
+        assert!(matches!(
+            FinTsConnector::new("10010010", "user", "pin", " "),
+            Err(ConnectorError::RequestFailure)
+        ));
+        assert!(first.capabilities().account_discovery);
+        assert!(first.capabilities().booked_balance);
+        assert!(first.capabilities().transaction_history);
+    }
+
+    #[test]
+    fn upstream_transport_decoding_errors_are_not_marked_retryable() {
+        assert_eq!(
+            map_fints_error(FinTSError::Transport("decode failed".to_owned())),
+            ConnectorError::RequestFailure
+        );
+        assert_eq!(
+            map_fints_error(FinTSError::Http {
+                status: 503,
+                message: "ignored".to_owned()
+            }),
+            ConnectorError::Transient(TransientFailure::TransportUnavailable)
+        );
+        assert_eq!(
+            map_fints_error(FinTSError::Http {
+                status: 500,
+                message: "ignored".to_owned()
+            }),
+            ConnectorError::RequestFailure
+        );
+        assert_eq!(
+            map_fints_error(FinTSError::Http {
+                status: 429,
+                message: "ignored".to_owned()
+            }),
+            ConnectorError::RateLimited
+        );
+    }
+
+    #[test]
+    fn operation_requires_an_explicit_pin_only_rule() {
+        let mut params = BankParams::new();
+        assert!(!operation_is_pin_only(&params, "HKSAL"));
+        assert!(!operation_is_pin_only(&params, "HKKAZ"));
+        params
+            .operation_tan_required
+            .insert(fints::SegmentType::new("HKSAL"), false);
+        assert!(operation_is_pin_only(&params, "HKSAL"));
+    }
+
+    #[test]
+    fn operation_rejects_missing_segment_capabilities() {
+        let params = BankParams::new();
+        assert!(!operation_supports_segment_version(&params, "HKSAL"));
+        assert!(!operation_supports_segment_version(&params, "HKKAZ"));
+    }
+}

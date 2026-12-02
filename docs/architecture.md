@@ -8,7 +8,7 @@ The native active ledger uses a random 256-bit data key with AES-256-GCM. An Arg
 
 On macOS, optional biometric unlocking stores the actual data key in the Data Protection Keychain. A native `SecAccessControl` item uses `biometryCurrentSet` and `WhenUnlockedThisDeviceOnly`; a fresh LocalAuthentication context requests access with zero Touch ID reuse. Enrollment changes, cancellation and other Keychain errors fail closed; passphrase recovery remains available. A duplicate Keychain item with an unknown access policy is rejected rather than updated. Windows currently uses the encrypted vault and passphrase; biometric unlock is reported as unsupported. Browser preview remains usable but stores plaintext in localStorage.
 
-Legacy `ledger.json`, `ledger.previous.json` and `ledger.next.json` migration requires explicit snapshot selection. Migration retains every plaintext copy for the user to review and remove manually after verifying the encrypted vault. The encrypted format is one bounded JSON snapshot, not SQLite or incremental storage. Provider passwords and bank connections do not exist in this prototype. No idle locking, OS sleep/session lock handling, vault key rotation, Windows credential protection, or cloud service exists yet.
+Legacy `ledger.json`, `ledger.previous.json` and `ledger.next.json` migration requires explicit snapshot selection. Migration retains every plaintext copy for the user to review and remove manually after verifying the encrypted vault. The encrypted format is one bounded JSON snapshot, not SQLite or incremental storage. Provider credentials are not persisted; the partial native FinTS adapter has not validated an institution against a live bank. No idle locking, OS sleep/session lock handling, vault key rotation, Windows credential protection, or cloud service exists yet.
 
 Data Protection Keychain behavior requires a suitably signed macOS app identity and supported entitlements. This branch has build and isolated cryptographic tests, but has not written to a real user Keychain or exercised biometric prompts; physical Touch ID and signed-release behavior remain unverified. macOS x86_64 cross-compilation and Windows runtime validation also remain open.
 
@@ -36,6 +36,7 @@ Avoid one giant encrypted blob: every transaction would force full re-download a
 
 1. Replace demo persistence with encrypted transactional local repository and explicit create/unlock/lock flows; verify crash recovery and migrations.
 2. Add connector boundary: FinTS/HBCI or regulated banking provider, consent/SCA, rate limits, bank-specific IDs and read-only sync first. Keep payment authorization separate from drafts.
+   - BANK-01 establishes the native read-only connector contract. BANK-02 remains partial: the FinTS adapter uses HIUPD and registry BICs, requires explicitly advertised PIN-only HKSAL/HKKAZ support, and has no live institution validation. Production access requires a registered GeldApp product ID; BANK-03 owns TAN/SCA flows.
 3. Add rules, splits, reconciliation and statement storage, plus fixture-based accounting tests.
 4. Prototype encrypted chunk protocol with two clients: offline edits, interrupted upload, CAS conflicts, key rotation, rollback and lost-key recovery.
 5. Ship a web client only after threat-model review, CSP/font hardening, key-custody tests and independent cryptography review.
