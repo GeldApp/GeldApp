@@ -222,23 +222,6 @@ async fn load_ledger(
 }
 
 #[tauri::command]
-async fn export_recovery_json(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, VaultState>,
-    data: String,
-    generation: u32,
-) -> Result<String, String> {
-    let data = Zeroizing::new(data);
-    let directory = app
-        .path()
-        .download_dir()
-        .map_err(|_| "Could not locate Downloads.".to_string())?;
-    let session = state.0.clone();
-    emit_idle_lock(&app, &session);
-    blocking(move || session.export_recovery_at(generation, &directory, &data)).await?
-}
-
-#[tauri::command]
 async fn save_ledger(
     app: tauri::AppHandle,
     state: tauri::State<'_, VaultState>,
@@ -360,7 +343,6 @@ pub fn run() {
         recover_previous_vault,
         lock_vault,
         load_ledger,
-        export_recovery_json,
         save_ledger,
         set_vault_biometric,
         vault_activity,
@@ -377,7 +359,6 @@ pub fn run() {
         recover_previous_vault,
         lock_vault,
         load_ledger,
-        export_recovery_json,
         save_ledger,
         set_vault_biometric,
         vault_activity,

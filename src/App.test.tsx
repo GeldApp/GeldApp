@@ -5,10 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { demoLedger } from './demo';
 import { MAX_ACCOUNTS, MAX_LEDGER_BYTES, MAX_TEXT_BYTES } from './domain';
 
-const native = vi.hoisted(() => ({ enabled:false, browserPreview:false, raw:'', calls:[] as string[], exportJson:null as null|(()=>Promise<string>) }));
+const native = vi.hoisted(() => ({ enabled:false, browserPreview:false, raw:'', calls:[] as string[] }));
 vi.mock('@tauri-apps/api/core', () => ({
  isTauri:()=>native.enabled,
- invoke:async (command:string)=>{native.calls.push(command);if(command==='vault_status')return {vault_exists:true,unlocked:true,legacy_files:[],biometric_enabled:false,biometric_available:false,biometric_supported:false,biometric_signing_entitlements:null,previous_vault_exists:false,generation:0,session_active:true,lock_reason:null,browser_preview:native.browserPreview};if(command==='vault_session_snapshot')return {generation:0,unlocked:true,session_active:true};if(command==='load_ledger')return native.raw;if(command==='export_recovery_json'&&native.exportJson)return native.exportJson();return undefined;},
+ invoke:async (command:string)=>{native.calls.push(command);if(command==='vault_status')return {vault_exists:true,unlocked:true,legacy_files:[],biometric_enabled:false,biometric_available:false,biometric_supported:false,biometric_signing_entitlements:null,previous_vault_exists:false,generation:0,session_active:true,lock_reason:null,browser_preview:native.browserPreview};if(command==='vault_session_snapshot')return {generation:0,unlocked:true,session_active:true};if(command==='load_ledger')return native.raw;return undefined;},
 }));
 vi.mock('@tauri-apps/api/app', () => ({ getVersion:async()=> 'test' }));
 vi.mock('@tauri-apps/api/event', () => ({ listen:async()=>()=>{} }));
@@ -29,7 +29,7 @@ async function submitRecovery(text:string,size?:number,bytes?:Uint8Array) {
  const form=host.querySelector<HTMLInputElement>('input[name="file"]')!.form!;
  try {await act(async()=>{form.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));});} finally {get.mockRestore();}
 }
-beforeEach(()=>{(globalThis as typeof globalThis & {IS_REACT_ACT_ENVIRONMENT:boolean}).IS_REACT_ACT_ENVIRONMENT=true;native.enabled=false;native.browserPreview=false;native.raw='';native.calls=[];native.exportJson=null;localStorage.clear();host=document.createElement('div');document.body.appendChild(host);root=createRoot(host);});
+beforeEach(()=>{(globalThis as typeof globalThis & {IS_REACT_ACT_ENVIRONMENT:boolean}).IS_REACT_ACT_ENVIRONMENT=true;native.enabled=false;native.browserPreview=false;native.raw='';native.calls=[];localStorage.clear();host=document.createElement('div');document.body.appendChild(host);root=createRoot(host);});
 afterEach(async()=>{await act(async()=>root.unmount());host.remove();vi.restoreAllMocks();vi.unstubAllGlobals();});
 
 describe('ledger changes in the workspace',()=>{
@@ -63,7 +63,7 @@ describe('ledger changes in the workspace',()=>{
  });
  it('opens authenticated legacy data in recovery without writing or discarding it',async()=>{
   const ledger=demoLedger();ledger.transactions[0].note='x'.repeat(MAX_TEXT_BYTES+1);native.enabled=true;native.raw=JSON.stringify(ledger);await mount();
-  expect(host.textContent).toContain('Your vault needs recovery.');expect(host.textContent).toContain('Normal editing is disabled');expect(host.textContent).toContain('Download unencrypted JSON');
+  expect(host.textContent).toContain('Your vault needs recovery.');expect(host.textContent).toContain('Normal editing is disabled');expect(host.textContent).toContain('Download encrypted recovery copy');expect(host.textContent).not.toContain('Download unencrypted JSON');
   expect(native.calls).toContain('load_ledger');expect(native.calls).not.toContain('save_ledger');expect(native.raw).toContain(ledger.transactions[0].note);
  });
  it.each(['text','collection'])('exports the unchanged browser ledger when legacy %s exceeds limits',async(kind)=>{
@@ -136,12 +136,6 @@ describe('ledger changes in the workspace',()=>{
   expect(native.calls).not.toContain('save_ledger');
   if(!isNative)expect(localStorage.getItem('geldapp.ledger.v1')).toBe(raw);
  });
- it('shows native string rejection from the recovery exporter',async()=>{
-  const legacy=demoLedger();legacy.transactions[0].note='x'.repeat(MAX_TEXT_BYTES+1);
-  native.enabled=true;native.raw=JSON.stringify(legacy);native.exportJson=async()=>{throw 'Downloads unavailable';};
-  await mount();await click(button('Download unencrypted JSON'));
-  expect(host.querySelector('[role="alert"]')?.textContent).toContain('Downloads unavailable');
- });
  it('preserves browser data on save failure and permits editing after a successful restore',async()=>{
   const legacy=demoLedger();legacy.transactions[0].note='x'.repeat(MAX_TEXT_BYTES+1);
   const raw=JSON.stringify(legacy);localStorage.setItem('geldapp.ledger.v1',raw);await mount();
@@ -166,16 +160,6 @@ describe('ledger changes in the workspace',()=>{
   const contents=await new Promise<string>((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result as string);reader.onerror=()=>reject(reader.error);reader.readAsText(downloaded!);});
   expect(contents).toBe(raw);await submitRecovery('{still broken');expect(setItem).not.toHaveBeenCalled();expect(localStorage.getItem('geldapp.ledger.v1')).toBe(raw);
   const corrected=demoLedger();await submitRecovery(JSON.stringify(corrected));expect(JSON.parse(localStorage.getItem('geldapp.ledger.v1')!)).toEqual(corrected);
- });
- it('does not release recovery plaintext when native authorization fails or the session changes',async()=>{
-  const legacy=demoLedger();legacy.transactions[0].note='x'.repeat(MAX_TEXT_BYTES+1);native.enabled=true;native.raw=JSON.stringify(legacy);
-  const create=vi.fn(()=> 'blob:recovery');vi.stubGlobal('URL',Object.assign(URL,{createObjectURL:create,revokeObjectURL:vi.fn()}));vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(()=>{});
-  native.exportJson=async()=>{throw new Error('Vault locked after inactivity.');};await mount();await click(button('Download unencrypted JSON'));
-  expect(create).not.toHaveBeenCalled();expect(native.calls).toContain('export_recovery_json');expect(host.textContent).toContain('Vault locked after inactivity.');
-  let release!:(path:string)=>void;const pending=new Promise<string>(resolve=>{release=resolve;});native.exportJson=()=>pending;
-  await act(async()=>{button('Download unencrypted JSON').click();await Promise.resolve();});
-  await act(async()=>{root.unmount();release('/Downloads/recovery.json');await pending;});
-  expect(create).not.toHaveBeenCalled();root=createRoot(host);
  });
  it('ignores a stale browser load after a corrected restore',async()=>{
   native.enabled=true;native.browserPreview=true;

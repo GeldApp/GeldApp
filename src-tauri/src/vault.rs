@@ -598,60 +598,6 @@ impl VaultSession {
             .map_err(|_| "Vault data is invalid".into())
     }
 
-    pub fn export_recovery_at(
-        &self,
-        generation: u32,
-        directory: &Path,
-        data: &str,
-    ) -> Result<String, String> {
-        if data.len() > 42_000_000 {
-            return Err("Recovery data exceeds 42 MB.".into());
-        }
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| "Vault session is unavailable".to_string())?;
-        check_state(&state, generation)?;
-        if state.key.is_none() {
-            return Err("Vault is locked.".into());
-        }
-        if state.last_activity.elapsed() >= IDLE_TIMEOUT {
-            let event = lock_state(&mut state, "idle");
-            state.pending_lock_event = Some(event);
-            return Err("Vault locked after inactivity.".into());
-        }
-        // Keep the session locked through the plaintext write: an OS or idle
-        // lock cannot invalidate this generation until the export is complete.
-        for index in 0..10_000 {
-            let name = if index == 0 {
-                "GeldApp-recovery.json".to_string()
-            } else {
-                format!("GeldApp-recovery-{index}.json")
-            };
-            let path = directory.join(name);
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            match options.open(&path) {
-                Ok(mut file) => {
-                    if file.write_all(data.as_bytes()).is_err() {
-                        drop(file);
-                        let _ = fs::remove_file(&path);
-                        return Err("Could not write the recovery JSON.".into());
-                    }
-                    return Ok(path.to_string_lossy().into_owned());
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => return Err("Could not create the recovery JSON in Downloads.".into()),
-            }
-        }
-        Err("Could not choose an unused recovery filename in Downloads.".into())
-    }
-
     #[cfg(test)]
     pub fn save(&self, directory: &Path, data: &str) -> Result<(), String> {
         self.save_at(self.generation(), directory, data)
@@ -1418,32 +1364,37 @@ mod tests {
         r#"{"version":1,"accounts":[],"transactions":[],"budgets":[],"drafts":[]}"#;
 
     #[test]
-    fn recovery_export_requires_current_unlocked_session_and_never_overwrites() {
-        let directory = tempfile::tempdir().unwrap();
-        let downloads = tempfile::tempdir().unwrap();
-        let session = VaultSession::new();
-        session.setup_at(0, directory.path(), PASS, LEDGER).unwrap();
-        fs::write(downloads.path().join("GeldApp-recovery.json"), "keep").unwrap();
-        let path = session
-            .export_recovery_at(0, downloads.path(), "secret")
-            .unwrap();
-        assert_eq!(fs::read_to_string(path).unwrap(), "secret");
-        assert_eq!(
-            fs::read_to_string(downloads.path().join("GeldApp-recovery.json")).unwrap(),
-            "keep"
-        );
-        session.lock_for_reason("sleep", false);
-        assert!(session
-            .export_recovery_at(0, downloads.path(), "stale")
-            .is_err());
-        assert_eq!(fs::read_dir(downloads.path()).unwrap().count(), 2);
-        session.set_os_active(true, "sleep");
-        session.unlock_at(1, directory.path(), PASS).unwrap();
-        session.state.lock().unwrap().last_activity = Instant::now() - IDLE_TIMEOUT;
-        assert!(session
-            .export_recovery_at(1, downloads.path(), "idle")
-            .is_err());
-        assert_eq!(fs::read_dir(downloads.path()).unwrap().count(), 2);
+    fn idle_and_os_lock_clear_the_key_while_an_operation_is_blocked() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        for idle in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let session = Arc::new(VaultSession::new());
+            session.setup_at(0, directory.path(), PASS, LEDGER).unwrap();
+            if idle {
+                session.state.lock().unwrap().last_activity = Instant::now() - IDLE_TIMEOUT;
+            }
+            let operation = session.operation.lock().unwrap();
+            let (send, receive) = mpsc::channel();
+            let other = Arc::clone(&session);
+            let worker = std::thread::spawn(move || {
+                let event = if idle {
+                    other.enforce_idle_timeout().unwrap()
+                } else {
+                    other.set_os_active(false, "sleep").unwrap()
+                };
+                send.send((event, other.session_snapshot().unwrap()))
+                    .unwrap();
+            });
+            let result = receive.recv_timeout(Duration::from_secs(2));
+            drop(operation);
+            worker.join().unwrap();
+            let (event, snapshot) = result.expect("lock waited for an ongoing operation");
+            assert_eq!(event.generation, 1);
+            assert!(!snapshot.unlocked);
+            assert!(session.state.lock().unwrap().key.is_none());
+        }
     }
 
     #[test]

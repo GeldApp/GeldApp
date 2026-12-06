@@ -61,7 +61,6 @@ export async function recoverPreviousVault(passphrase:string,generation:number) 
 export async function lockVault(generation:number) { if(isTauri()) await invoke('lock_vault',{generation}); }
 export async function setVaultBiometric(enabled:boolean,generation:number) { await invoke('set_vault_biometric',{enabled,generation}); }
 export async function vaultActivity(generation:number) { if(isTauri()) await invoke('vault_activity',{generation}); }
-export async function exportRecoveryJson(data:string,generation:number) { return invoke<string>('export_recovery_json',{data,generation}); }
 
 export async function readUtf8File(file:File) {
   const bytes=await file.arrayBuffer();

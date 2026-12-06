@@ -19,6 +19,13 @@ describe('encrypted recovery copies',()=>{
   expect(await decryptRecoveryBackup(encrypted,password)).toBe(raw);
   await expect(decryptBackup(encrypted,password)).rejects.toThrow();
  });
+ it('preserves malformed authenticated data without accepting it as a new ledger',async()=>{
+  const raw='{malformed legacy data';const password='a recovery passphrase';
+  const encrypted=await encryptRecoveryBackup(raw,password);
+  expect(encrypted).not.toContain(raw);
+  expect(await decryptRecoveryBackup(encrypted,password)).toBe(raw);
+  await expect(decryptBackup(encrypted,password)).rejects.toThrow();
+ });
  it('rejects authenticated backup plaintext containing invalid UTF-8',async()=>{
   const password='a recovery passphrase';const salt=crypto.getRandomValues(new Uint8Array(16));const iv=crypto.getRandomValues(new Uint8Array(12));
   const material=await crypto.subtle.importKey('raw',new TextEncoder().encode(password),'PBKDF2',false,['deriveKey']);
