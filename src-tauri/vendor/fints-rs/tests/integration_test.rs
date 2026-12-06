@@ -318,6 +318,54 @@ async fn signed_hisal_amounts_fail_balance_request() {
 }
 
 #[tokio::test]
+async fn successful_initialization_requires_an_assigned_dialog() {
+    let (child, port) = spawn_mock_server_scenario("unassigned_dialog").expect("mock server");
+    let _guard = MockServerGuard(child);
+    assert!(matches!(mock_dialog(port).sync().await, Err(fints::FinTSError::Parse(_))));
+    assert!(matches!(mock_dialog(port).init().await, Err(fints::FinTSError::Parse(_))));
+    assert!(matches!(mock_dialog(port).init_no_tan().await, Err(fints::FinTSError::Parse(_))));
+
+    let wrong_pin = Dialog::new(
+        &mock_url(port), &Blz::new("12345678"), &UserId::new("test1"),
+        &Pin::new("wrong"), &ProductId::new("TEST-123"),
+    ).unwrap();
+    assert!(matches!(wrong_pin.sync().await, Err(fints::FinTSError::PinWrong)));
+    let wrong_pin_init = Dialog::new(
+        &mock_url(port), &Blz::new("12345678"), &UserId::new("test1"),
+        &Pin::new("wrong"), &ProductId::new("TEST-123"),
+    ).unwrap();
+    assert!(matches!(wrong_pin_init.init().await, Err(fints::FinTSError::PinWrong)));
+    let wrong_pin_no_tan = Dialog::new(
+        &mock_url(port), &Blz::new("12345678"), &UserId::new("test1"),
+        &Pin::new("wrong"), &ProductId::new("TEST-123"),
+    ).unwrap();
+    assert!(matches!(wrong_pin_no_tan.init_no_tan().await, Err(fints::FinTSError::PinWrong)));
+}
+
+#[tokio::test]
+async fn successful_initialization_accepts_an_assigned_dialog() {
+    let (child, port) = spawn_mock_server_scenario("initialization_control").expect("mock server");
+    let _guard = MockServerGuard(child);
+    assert!(mock_dialog(port).sync().await.is_ok());
+    assert!(matches!(mock_dialog(port).init().await, Ok(InitResult::Opened(_, _))));
+    assert!(mock_dialog(port).init_no_tan().await.is_ok());
+}
+
+#[tokio::test]
+async fn contradictory_or_missing_booked_currency_fails_balance_request() {
+    for scenario in ["currency_mismatch", "missing_booked_currency"] {
+        let (child, port) = spawn_mock_server_scenario(scenario).expect("mock server");
+        let _guard = MockServerGuard(child);
+        let (synced, _) = mock_dialog(port).sync().await.expect("sync");
+        let (params, sys_id) = synced.end().await.expect("end");
+        let (mut open, _) = mock_dialog(port).with_system_id(&sys_id)
+            .with_params(&params).init_no_tan().await.expect("init");
+        let account = Account::new("DE11123456780000000001", "GENODE23X42").unwrap();
+        assert!(matches!(open.balance(&account).await, Err(fints::FinTSError::Parse(_))), "{scenario}");
+    }
+}
+
+#[tokio::test]
 async fn balance_rejects_a_different_or_unverifiable_account() {
     let (child, port) = spawn_mock_server_scenario("").expect("mock server");
     let _guard = MockServerGuard(child);

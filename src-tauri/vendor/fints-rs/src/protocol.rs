@@ -626,6 +626,13 @@ impl<S: std::fmt::Debug> Dialog<S> {
         }
     }
 
+    fn require_dialog_id(&self) -> Result<()> {
+        if !self.dialog_id.is_assigned() {
+            return Err(FinTSError::Parse("Bank did not assign a dialog ID".into()));
+        }
+        Ok(())
+    }
+
     fn transition<T: std::fmt::Debug>(self) -> Dialog<T> {
         Dialog {
             connection: self.connection, blz: self.blz, user_id: self.user_id,
@@ -695,6 +702,7 @@ impl Dialog<New> {
                 return Err(error);
             }
         }
+        self.require_dialog_id()?;
 
         // Log all BPD parameter segments for diagnostics
         let bpd_summary: Vec<String> = self.params.bpd_segments.iter()
@@ -742,6 +750,7 @@ impl Dialog<New> {
         // Response-driven transition per spec:
         if response.needs_tan() {
             if let Some(challenge) = response.get_tan_challenge() {
+                self.require_dialog_id()?;
                 let challenge = TanChallenge {
                     decoupled: challenge.decoupled || self.params.is_decoupled(),
                     ..challenge
@@ -764,6 +773,7 @@ impl Dialog<New> {
             let _ = self.send_end().await;
             return Err(error);
         }
+        self.require_dialog_id()?;
         info!("[FinTS] Init opened without TAN");
         Ok(InitResult::Opened(self.transition(), response))
     }
@@ -796,6 +806,7 @@ impl Dialog<New> {
             let _ = self.send_end().await;
             return Err(error);
         }
+        self.require_dialog_id()?;
         Ok((self.transition(), response))
     }
 }

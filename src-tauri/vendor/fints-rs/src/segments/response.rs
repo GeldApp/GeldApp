@@ -308,14 +308,13 @@ pub(crate) fn parse_hisal(seg: &RawSegment) -> Option<AccountBalance> {
     };
 
     let currency_from_header = read_str(seg, 3, 0);
-    let final_currency = if currency.is_empty() {
-        currency_from_header
-    } else {
-        currency
-    };
-    if final_currency.is_empty() {
+    if currency.is_empty()
+        || (!currency_from_header.is_empty() && currency_from_header != currency)
+        || seg.deg(3).len() > 1
+    {
         return None;
     }
+    let final_currency = currency;
 
     // Pending balance (DEG 5) — same format as booked balance
     let (pending_amount, pending_date) = {
@@ -1019,6 +1018,24 @@ mod tests {
         )).unwrap();
         assert_eq!(balance.amount, Decimal::new(-1200, 2));
         assert_eq!(balance.currency.as_str(), "EUR");
+    }
+
+    #[test]
+    fn hisal_requires_consistent_verifiable_currencies() {
+        for segment in [
+            "HISAL:1:7+account+name+USD+C:12,00:EUR:20260315'",
+            "HISAL:1:7+account+name+EUR+C:12,00::20260315'",
+            "HISAL:1:7+account+name+EUR:USD+C:12,00:EUR:20260315'",
+            "HISAL:1:7+account+name+EUR+C:12,00:EUR:20260315+D:1,00:USD:20260315'",
+        ] {
+            assert!(parse_hisal(&parse_segment(segment)).is_none(), "{segment}");
+        }
+        for segment in [
+            "HISAL:1:7+account+name+EUR+C:12,00:EUR:20260315+D:1,00:EUR:20260315'",
+            "HISAL:1:7+account+name++C:12,00:EUR:20260315'",
+        ] {
+            assert_eq!(parse_hisal(&parse_segment(segment)).unwrap().currency.as_str(), "EUR");
+        }
     }
 
     #[test]

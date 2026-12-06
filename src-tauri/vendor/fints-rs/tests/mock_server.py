@@ -107,10 +107,11 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                     responses.append(
                         "3938::Ihr Zugang ist vorläufig gesperrt.".encode("utf-8")
                     )
-                else:
+                elif scenario not in ("unassigned_dialog", "initialization_control"):
                     responses.append(
                         b"3920::Zugelassene TAN-Verfahren fur den Benutzer:942"
                     )
+                if pin != "3938":
                     responses.append(b"0901::*PIN gultig.")
                 responses.append(b"0020::*Dialoginitialisierung erfolgreich")
 
@@ -141,9 +142,12 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                     booked = "1,00000000000000000000000000001"
                 pending = "+D:-1,00:EUR:20250115" if scenario == "negative_pending" else ""
                 account_number = "2" if scenario == "wrong_balance_account" else "1"
+                account_currency = "USD" if scenario == "currency_mismatch" else "EUR"
+                booked_currency = "" if scenario == "missing_booked_currency" else "EUR"
                 result.append(
-                    "HISAL::7:{segno}+{account_number}::280:12345678+Girokonto+EUR+C:{booked}:EUR:20250115{pending}'".format(
-                        segno=segno, account_number=account_number, booked=booked, pending=pending
+                    "HISAL::7:{segno}+{account_number}::280:12345678+Girokonto+{account_currency}+C:{booked}:{booked_currency}:20250115{pending}'".format(
+                        segno=segno, account_number=account_number, booked=booked, pending=pending,
+                        account_currency=account_currency, booked_currency=booked_currency
                     ).encode("us-ascii")
                 )
 
@@ -278,6 +282,8 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                 # HNHBK with correct size
                 # Header template: HNHBK:1:3+NNNNNNNNNNNN+300+dialog_id+msg_num'
                 header_tpl = "HNHBK:1:3+{size:012d}+300+{did}+{num}'"
+                if scenario == "unassigned_dialog":
+                    dialog_id = "0"
                 # First compute with placeholder
                 header_test = header_tpl.format(size=0, did=dialog_id, num=msg_num)
                 total = len(header_test.encode("us-ascii")) + len(body)
