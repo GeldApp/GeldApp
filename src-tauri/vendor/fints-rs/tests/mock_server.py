@@ -174,7 +174,7 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                         b":25:12345678/0000000001",
                         b":28C:0",
                         b":60F:C150101EUR1041,23",
-                        b":61:150101C182,34NMSCNONREF//BANK-1",
+                        b":61:1501010101C182,34NMSCNONREF//BANK-1",
                         b":86:051?00UEBERWEISG?10931?20Ihre Kontonummer 0000001234",
                         b"?21/Test Ueberweisung 1?22n WS EREF: 1100011011 IBAN:",
                         b"?23 DE1100000100000001234 BIC?24: GENODE11 ?1011010100",
@@ -188,12 +188,12 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                         b":25:12345678/0000000001",
                         b":28C:0",
                         b":60F:C150301EUR1223,57",
-                        b":61:150301C100,03NMSCNONREF//BANK-2",
+                        b":61:1503010301C100,03NMSCNONREF//BANK-2",
                         b":86:051?00UEBERWEISG?10931?20Ihre Kontonummer 0000001234",
                         b"?21/Test Ueberweisung 2?22n WS EREF: 1100011011 IBAN:",
                         b"?23 DE1100000100000001234 BIC?24: GENODE11 ?1011010100",
                         b"?31?32Bank",
-                        b":61:150301C100,00NMSCNONREF//BANK-3",
+                        b":61:1503010301C100,00NMSCNONREF//BANK-3",
                         b":86:051?00UEBERWEISG?10931?20Ihre Kontonummer 0000001234",
                         b"?21/Test Ueberweisung 3?22n WS EREF: 1100011011 IBAN:",
                         b"?23 DE1100000100000001234 BIC?24: GENODE11 ?1011010100",
@@ -280,8 +280,8 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                 )
 
                 # HNHBK with correct size
-                # Header template: HNHBK:1:3+NNNNNNNNNNNN+300+dialog_id+msg_num'
-                header_tpl = "HNHBK:1:3+{size:012d}+300+{did}+{num}'"
+                # The response references the request in its assigned dialog.
+                header_tpl = "HNHBK:1:3+{size:012d}+300+{did}+{num}+{did}:{num}'"
                 if scenario == "unassigned_dialog":
                     dialog_id = "0"
                 # First compute with placeholder

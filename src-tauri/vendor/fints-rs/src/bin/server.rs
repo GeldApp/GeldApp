@@ -530,11 +530,10 @@ fn build_envelope(dialog_id: &str, msg_num: u32, inner: &[u8]) -> Vec<u8> {
     body.extend_from_slice(b"'");
     body.extend_from_slice(hnhbs.as_bytes());
 
-    // Header template: HNHBK:1:3+NNNNNNNNNNNN+300+dialog_id+msg_num'
-    // Compute with placeholder size (0)
-    let header_test = format!("HNHBK:1:3+{:012}+300+{}+{}'", 0, dialog_id, msg_num);
+    // Include the referenced request in the assigned dialog.
+    let header_test = format!("HNHBK:1:3+{:012}+300+{}+{}+{}:{}'", 0, dialog_id, msg_num, dialog_id, msg_num);
     let total = header_test.len() + body.len();
-    let header = format!("HNHBK:1:3+{:012}+300+{}+{}'", total, dialog_id, msg_num);
+    let header = format!("HNHBK:1:3+{:012}+300+{}+{}+{}:{}'", total, dialog_id, msg_num, dialog_id, msg_num);
 
     let mut result = Vec::new();
     result.extend_from_slice(header.as_bytes());

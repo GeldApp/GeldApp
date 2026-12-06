@@ -267,6 +267,9 @@ impl Response {
 
     /// Check for fatal errors. Returns `Ok(())` if no errors.
     pub fn check_errors(&self) -> Result<()> {
+        if self.all_codes().any(|code| matches!(code.code(), "3938" | "9075")) {
+            return Err(FinTSError::Auth("Bank requires authentication".into()));
+        }
         if let Some(code) = self.all_codes().find(|code| {
             matches!(code.kind, ResponseCodeKind::PinWrong | ResponseCodeKind::PinInvalid | ResponseCodeKind::AccountLocked | ResponseCodeKind::AuthenticationMissing)
         }) {
@@ -375,10 +378,11 @@ impl BankParams {
                 "HIBPA" => self.bpd_version = parse_hibpa_version(seg),
                 "HITANS" => self.tan_methods.extend(parse_hitans(seg)),
                 "HIPINS" => {
-                    let m = parse_hipins(seg);
-                    if !m.is_empty() {
-                        info!("[FinTS] HIPINS: {} operation rules", m.len());
-                        self.operation_tan_required.extend(m);
+                    for (operation, required) in parse_hipins(seg)? {
+                        if self.operation_tan_required.insert(operation, required)
+                            .is_some_and(|old| old != required) {
+                            return Err(FinTSError::Parse("Conflicting HIPINS rules".into()));
+                        }
                     }
                 }
                 "HIUPA" => self.upd_version = parse_hiupa_version(seg),
@@ -695,12 +699,9 @@ impl Dialog<New> {
         self.extract_dialog_id(&response);
         self.params.ingest_response(&response, &mut self.system_id)?;
 
-        // Check for fatal errors (sync dialog should not require TAN)
-        if !response.needs_tan() {
-            if let Err(error) = response.check_errors() {
-                let _ = self.send_end().await;
-                return Err(error);
-            }
+        if let Err(error) = response.check_errors() {
+            let _ = self.send_end().await;
+            return Err(error);
         }
         self.require_dialog_id()?;
 
@@ -733,6 +734,10 @@ impl Dialog<New> {
         let response = self.send_segments(&segments).await?;
         self.extract_dialog_id(&response);
         self.params.ingest_response(&response, &mut self.system_id)?;
+        if let Err(error) = response.check_errors() {
+            let _ = self.send_end().await;
+            return Err(error);
+        }
 
         if response.all_codes().any(|code| matches!(code.kind, ResponseCodeKind::AllowedSecurityFunctions(_)))
             && !response.allowed_security_functions().contains(&self.params.selected_security_function)
@@ -790,6 +795,10 @@ impl Dialog<New> {
         let response = self.send_segments(&segments).await?;
         self.extract_dialog_id(&response);
         self.params.ingest_response(&response, &mut self.system_id)?;
+        if let Err(error) = response.check_errors() {
+            let _ = self.send_end().await;
+            return Err(error);
+        }
         if response.all_codes().any(|code| matches!(code.kind, ResponseCodeKind::AllowedSecurityFunctions(_)))
             && !response.allowed_security_functions().contains(&self.params.selected_security_function)
         {
@@ -967,6 +976,7 @@ pub enum HoldingsResult {
 }
 
 fn tan_challenge_or_error(response: &Response) -> Result<Option<TanChallenge>> {
+    response.check_errors()?;
     if response.needs_tan() {
         return response
             .get_tan_challenge()
@@ -988,6 +998,17 @@ fn validated_touchdown(response: &Response) -> Result<Option<TouchdownPoint>> {
         ));
     }
     Ok(touchdown)
+}
+
+fn transaction_data(response: &Response, touchdown: Option<&TouchdownPoint>) -> Result<Mt940ExtractedData> {
+    let no_entries = touchdown.is_none() && !response.segments.iter().any(|s| s.segment_type() == "HIKAZ")
+        && response.segments.iter().filter(|s| s.segment_type() == "HIRMS" && s.segment_reference() == Some(3))
+            .any(|s| ResponseCode::parse_from_segment(s).is_ok_and(|codes| codes.iter().any(|c| c.code() == "3010")));
+    if no_entries {
+        Ok(Mt940ExtractedData { booked: Vec::new(), pending: Vec::new() })
+    } else {
+        extract_mt940_data(&response.segments)
+    }
 }
 
 // ── Dialog<Open> ─────────────────────────────────────────────────────────────
@@ -1091,9 +1112,8 @@ impl Dialog<Open> {
         // Check errors
         response.check_errors()?;
 
-        // Extract MT940 data
-        let mt940 = extract_mt940_data(&response.segments)?;
         let td = validated_touchdown(&response)?;
+        let mt940 = transaction_data(&response, td.as_ref())?;
 
         Ok(TransactionResult::Success(TransactionPage {
             booked: Mt940Data(mt940.booked),
@@ -1269,16 +1289,39 @@ fn parse_response(
         .expect("presence checked");
     let trailer_num = hnhbs.deg(1).get_str(0);
     let expected = expected_msg_num.to_string();
-    if resp_num != expected || trailer_num != resp_num {
-        return Err(FinTSError::Parse(
-            "FinTS response message number does not match the request envelope".into(),
-        ));
+    if resp_num.is_empty() || resp_num.len() > 4 || !resp_num.bytes().all(|b| b.is_ascii_digit())
+        || trailer_num != resp_num {
+        return Err(FinTSError::Parse("Invalid FinTS response message number".into()));
     }
-    if request_dialog_id.is_assigned() && response_dialog_id != request_dialog_id.as_str()
-    {
-        return Err(FinTSError::Parse(
-            "FinTS response dialog does not match the request".into(),
-        ));
+    let abort = outer_segments.len() == 3
+        && outer_segments[1].segment_type() == "HIRMG"
+        && ResponseCode::parse_from_segment(&outer_segments[1])
+            .is_ok_and(|codes| codes.iter().any(|code| code.is_error()));
+    let abort_unknown = abort && (response_dialog_id == "unbekannt" || resp_num == "9999");
+    let reference = hnhbk.deg(5);
+    if abort_unknown {
+        if !matches!(reference.0.as_slice(),
+            [parser::DataElement::Text(dialog), parser::DataElement::Text(number)]
+                if dialog == response_dialog_id && number == &resp_num)
+            || (response_dialog_id != "unbekannt" && request_dialog_id.is_assigned()
+                && response_dialog_id != request_dialog_id.as_str())
+            || (resp_num != "9999" && resp_num != expected) {
+            return Err(FinTSError::Parse("Invalid FinTS abort reference".into()));
+        }
+    } else {
+        let expected_dialog = if request_dialog_id.is_assigned() {
+            request_dialog_id.as_str()
+        } else {
+            response_dialog_id
+        };
+        match reference.0.as_slice() {
+            [parser::DataElement::Text(dialog), parser::DataElement::Text(number)]
+                if dialog == expected_dialog && number == &expected => {}
+            _ => return Err(FinTSError::Parse("FinTS reference message does not match request".into())),
+        }
+        if request_dialog_id.is_assigned() && response_dialog_id != request_dialog_id.as_str() {
+            return Err(FinTSError::Parse("FinTS response dialog does not match request".into()));
+        }
     }
     let wrapped = count("HNVSD") == 1;
     if wrapped && (outer_segments.len() != 4
@@ -1365,6 +1408,35 @@ mod tan_requirement_tests {
             tan_challenge_or_error(&response),
             Err(FinTSError::TanRequired)
         ));
+    }
+
+    #[test]
+    fn authentication_failures_override_success_and_tan() {
+        for code in ["3938", "9075"] {
+            let response = Response {
+                segments: Vec::new(),
+                global_codes: vec![ResponseCode::new("0020", "OK"), ResponseCode::new(code, "Authentication")],
+                segment_codes: vec![ResponseCode::new("0030", "TAN")],
+            };
+            assert!(matches!(tan_challenge_or_error(&response), Err(FinTSError::Auth(_))));
+        }
+    }
+
+    #[test]
+    fn no_entries_requires_the_requested_operation_and_no_continuation() {
+        for (wire, allowed) in [
+            ("HIRMS:4:2:3+3010::No entries'", true),
+            ("HIRMS:4:2:4+3010::No entries'", false),
+            ("HIRMS:4:2:3+0020::OK'", false),
+        ] {
+            let response = Response {
+                segments: parser::parse_message(wire.as_bytes()).unwrap(),
+                global_codes: Vec::new(),
+                segment_codes: Vec::new(),
+            };
+            assert_eq!(transaction_data(&response, None).is_ok(), allowed);
+            assert!(transaction_data(&response, Some(&TouchdownPoint::new("next"))).is_err());
+        }
     }
 }
 
@@ -1473,7 +1545,7 @@ mod envelope_tests {
     use super::*;
 
     fn response_with_payload(payload: &[u8]) -> Vec<u8> {
-        let header = b"HNHBK:1:3+0+300+0+1'HNVSK:2:3+...'";
+        let header = b"HNHBK:1:3+0+300+0+1+0:1'HNVSK:2:3+...'";
         let trailer = b"'HNHBS:3:1+1'";
         let mut result = header.to_vec();
         result.extend_from_slice(format!("HNVSD:3:1+@{}@", payload.len()).as_bytes());
@@ -1499,7 +1571,7 @@ mod envelope_tests {
     fn rejects_mismatched_message_numbers_and_dialogs() {
         let mismatch = String::from_utf8(response_with_payload(b"HIRMG:4:2+0020::OK'"))
             .unwrap()
-            .replace("+300+0+1'HNVSK", "+300+0+2'HNVSK")
+            .replace("+300+0+1+0:1'HNVSK", "+300+0+2+0:1'HNVSK")
             .into_bytes();
         assert!(parse(&mismatch).is_err());
         let other_dialog = response_with_payload(b"HIRMG:4:2+0020::OK'");
@@ -1511,13 +1583,48 @@ mod envelope_tests {
     }
 
     #[test]
+    fn correlates_reference_independently_of_bank_counter() {
+        let response = String::from_utf8(response_with_payload(b"HIRMG:4:2+0020::OK'")).unwrap()
+            .replace("+300+0+1+0:1'HNVSK", "+300+DIALOG+7+DIALOG:2'HNVSK")
+            .replace("HNHBS:3:1+1'", "HNHBS:3:1+7'");
+        assert!(parse_response(response.as_bytes(), 2, &DialogId::new("DIALOG")).is_ok());
+        for invalid in [
+            response.replace("DIALOG:2'HNVSK", "DIALOG:1'HNVSK"),
+            response.replace("DIALOG:2'HNVSK", "OTHER:2'HNVSK"),
+            response.replace("DIALOG:2'HNVSK", "DIALOG:2:3'HNVSK"),
+            response.replace("+DIALOG:2'HNVSK", "'HNVSK"),
+            response.replace("+DIALOG:2'HNVSK", "+'HNVSK"),
+            response.replace("+DIALOG:2'HNVSK", "+DIALOG'HNVSK"),
+            response.replace("+DIALOG:2'HNVSK", "+DIALOG:'HNVSK"),
+            response.replace("HNHBS:3:1+7'", "HNHBS:3:1+2'"),
+        ] {
+            assert!(parse_response(invalid.as_bytes(), 2, &DialogId::new("DIALOG")).is_err());
+        }
+        let same_counter = String::from_utf8(response_with_payload(b"HIRMG:4:2+0020::OK'")).unwrap();
+        assert!(parse(same_counter.replace("+0:1'HNVSK", "'HNVSK").as_bytes()).is_err());
+        assert!(parse(same_counter.replace("+0:1'HNVSK", "+0:'HNVSK").as_bytes()).is_err());
+    }
+
+    #[test]
+    fn accepts_specified_abort_and_initialization_reference() {
+        let init = String::from_utf8(response_with_payload(b"HIRMG:4:2+0020::OK'")).unwrap()
+            .replace("+300+0+1+0:1'HNVSK", "+300+NEW+1+NEW:1'HNVSK");
+        assert!(parse(init.as_bytes()).is_ok());
+        assert!(parse(init.replace("NEW:1'HNVSK", "0:1'HNVSK").as_bytes()).is_err());
+        let abort = "HNHBK:1:3+0+300+unbekannt+9999+unbekannt:9999'HIRMG:2:2+9010::Error'HNHBS:3:1+9999'";
+        assert!(parse_response(abort.as_bytes(), 2, &DialogId::new("DIALOG")).is_ok());
+        assert!(parse_response(abort.replace("unbekannt:9999", "unbekannt:2").as_bytes(), 2, &DialogId::new("DIALOG")).is_err());
+        assert!(parse_response(abort.replace("9010", "0020").as_bytes(), 2, &DialogId::new("DIALOG")).is_err());
+    }
+
+    #[test]
     fn requires_one_textual_dialog_id() {
         for id in ["DIALOG", "0"] {
-            let message = format!("HNHBK:1:3+0+300+{id}+1'HIRMG:2:2+9010::Error'HNHBS:3:1+1'");
+            let message = format!("HNHBK:1:3+0+300+{id}+1+{id}:1'HIRMG:2:2+9010::Error'HNHBS:3:1+1'");
             assert!(parse(message.as_bytes()).is_ok());
         }
         for id in ["DIALOG:OTHER", "DIALOG:", "DIALOG:@1@X", "@6@DIALOG", ""] {
-            let message = format!("HNHBK:1:3+0+300+{id}+1'HIRMG:2:2+9010::Error'HNHBS:3:1+1'");
+            let message = format!("HNHBK:1:3+0+300+{id}+1+{id}:1'HIRMG:2:2+9010::Error'HNHBS:3:1+1'");
             assert!(parse(message.as_bytes()).is_err(), "{id:?}");
             assert!(parse_response(message.as_bytes(), 1, &DialogId::new("DIALOG")).is_err());
         }
@@ -1559,7 +1666,7 @@ mod envelope_tests {
         )).unwrap();
         assert!(response.needs_tan());
         assert!(matches!(tan_challenge_or_error(&response), Err(FinTSError::TanRequired)));
-        let unwrapped = b"HNHBK:1:3+0+300+0+1'HIRMG:3:2+9800::Rejected+9040'HNHBS:4:1+1'";
+        let unwrapped = b"HNHBK:1:3+0+300+0+1+0:1'HIRMG:3:2+9800::Rejected+9040'HNHBS:4:1+1'";
         assert!(matches!(parse(unwrapped), Err(FinTSError::Parse(_))));
     }
 
@@ -1586,7 +1693,7 @@ mod envelope_tests {
     fn allows_only_well_framed_unwrapped_negative_replies() {
         for code in ["9800", "9942", "9910"] {
             let wire = format!(
-                "HNHBK:1:3+0+300+0+1'HIRMG:3:2+{code}::Rejected'HNHBS:4:1+1'"
+                "HNHBK:1:3+0+300+0+1+0:1'HIRMG:3:2+{code}::Rejected'HNHBS:4:1+1'"
             );
             let response = parse(wire.as_bytes()).unwrap();
             assert_eq!(response.global_codes[0].code(), code);
@@ -1594,7 +1701,7 @@ mod envelope_tests {
                 assert!(matches!(response.check_errors(), Err(FinTSError::PinWrong)));
             }
         }
-        let success = b"HNHBK:1:3+0+300+0+1'HIRMG:3:2+0020::OK'HNHBS:4:1+1'";
+        let success = b"HNHBK:1:3+0+300+0+1+0:1'HIRMG:3:2+0020::OK'HNHBS:4:1+1'";
         assert!(parse(success).is_err());
     }
 
@@ -1799,7 +1906,7 @@ mod dialog_wire_tests {
                 }
                 let payload = if number == 1 { first_payload } else { b"HIRMG:4:2+0010::OK'" };
                 let mut wire = format!(
-                    "HNHBK:1:3+0+300+dialog+{number}'HNVSK:998:3+placeholder'HNVSD:999:1+@{}@",
+                    "HNHBK:1:3+0+300+dialog+{number}+dialog:{number}'HNVSK:998:3+placeholder'HNVSD:999:1+@{}@",
                     payload.len()
                 ).into_bytes();
                 wire.extend_from_slice(payload);

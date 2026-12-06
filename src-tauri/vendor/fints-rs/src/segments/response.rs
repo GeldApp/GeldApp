@@ -669,26 +669,26 @@ pub(crate) fn extract_allowed_security_functions(codes: &[ResponseCode]) -> Vec<
     Vec::new()
 }
 
-/// Parse HIPINS: which operations require PIN authentication.
-pub(crate) fn parse_hipins(seg: &RawSegment) -> std::collections::HashMap<SegmentType, bool> {
+/// Parse the operation pairs in the PIN/TAN parameter group.
+pub(crate) fn parse_hipins(seg: &RawSegment) -> crate::error::Result<std::collections::HashMap<SegmentType, bool>> {
     let mut map = std::collections::HashMap::new();
-
-    for deg_idx in 1..seg.deg_count() {
-        let d = seg.deg(deg_idx);
-        let mut i = 0;
-        while i + 1 < d.len() {
-            let key = d.get_str(i);
-            let val = d.get_str(i + 1);
-            if key.len() == 5 && key.starts_with("HK") && (val == "J" || val == "N") {
-                map.insert(SegmentType::new(key), val == "J");
-                i += 2;
-            } else {
-                i += 1;
-            }
+    let fields = &seg.deg(4).0;
+    if fields.len() < 5 || (fields.len() - 5) % 2 != 0 {
+        return Err(crate::error::FinTSError::Parse("Malformed HIPINS parameters".into()));
+    }
+    for pair in fields[5..].chunks_exact(2) {
+        let (Some(key), Some(val)) = (pair[0].as_str(), pair[1].as_str()) else {
+            return Err(crate::error::FinTSError::Parse("Malformed HIPINS operation".into()));
+        };
+        if !key.starts_with("HK") || !(5..=6).contains(&key.len()) || !matches!(val, "J" | "N") {
+            return Err(crate::error::FinTSError::Parse("Malformed HIPINS operation".into()));
+        }
+        let required = val == "J";
+        if map.insert(SegmentType::new(key), required).is_some_and(|old| old != required) {
+            return Err(crate::error::FinTSError::Parse("Conflicting HIPINS rules".into()));
         }
     }
-
-    map
+    Ok(map)
 }
 
 /// Extract touchdown point from response codes.
@@ -818,13 +818,18 @@ mod tests {
 
     #[test]
     fn test_parse_hipins() {
-        // Simplified HIPINS segment with operation TAN requirements
-        let seg = parse_segment("HIPINS:6:1:4+1+1+0+HKSAL:N+HKKAZ:N+HKCCS:J+HKTAN:N'");
-        let map = parse_hipins(&seg);
+        let seg = parse_segment("HIPINS:6:1:4+1+1+0+5:20:6:Benutzer:Kunde:HKSAL:N:HKKAZ:N:HKCCS:J:HKTAN:N'");
+        let map = parse_hipins(&seg).unwrap();
         assert_eq!(map.get(&SegmentType::new("HKSAL")), Some(&false));
         assert_eq!(map.get(&SegmentType::new("HKKAZ")), Some(&false));
         assert_eq!(map.get(&SegmentType::new("HKCCS")), Some(&true));
         assert_eq!(map.get(&SegmentType::new("HKTAN")), Some(&false));
+        let labels = parse_segment("HIPINS:6:1:4+1+1+0+5:20:6:HKSAL:N:HKKAZ:J'");
+        let map = parse_hipins(&labels).unwrap();
+        assert!(!map.contains_key(&SegmentType::new("HKSAL")));
+        assert_eq!(map.get(&SegmentType::new("HKKAZ")), Some(&true));
+        let conflicting = parse_segment("HIPINS:6:1:4+1+1+0+5:20:6:::HKSAL:N:HKSAL:J'");
+        assert!(parse_hipins(&conflicting).is_err());
     }
 
     // ── Segment version lookup ─────────────────────────────────────────
