@@ -37,13 +37,14 @@ describe('vault recovery publication',()=>{
   expect(host.textContent).toContain('lock the vault');
   await act(async()=>root.render(<VaultGate status={status} isGenerationCurrent={()=>true} onUnlocked={async()=>{}} reconcileStatus={async()=>{}}/>));
   expect(host.textContent).toContain('Extract an encrypted recovery copy');
+  vi.spyOn(storage,'getVaultSessionSnapshot').mockResolvedValue({generation:1,session_active:true,unlocked:false,lock_reason:null});
   const file=new File(['encrypted artifact'],'recovery.geld');Object.defineProperty(file,'arrayBuffer',{value:async()=>new TextEncoder().encode('encrypted artifact').buffer});
   const decrypt=vi.spyOn(storage,'decryptRecoveryBackup').mockResolvedValue(raw);
   const selected=vi.spyOn(FormData.prototype,'get').mockImplementation(name=>name==='backup'?file:name==='password'?password:null);
   await submit(host.querySelector<HTMLInputElement>('input[name="backup"]')!.form!);selected.mockRestore();
   expect(decrypt).toHaveBeenCalledWith('encrypted artifact',password);
   expect(download).toHaveBeenLastCalledWith('GeldApp-recovery.json',raw);
-  expect(host.textContent).toContain('Unencrypted recovery JSON downloaded');
+  expect(host.textContent).toContain('Unencrypted recovery JSON download requested');
  });
  it('reports authorization failures without publishing an artifact',async()=>{
   vi.spyOn(storage,'encryptRecoveryBackup').mockResolvedValue('encrypted artifact');
@@ -71,5 +72,30 @@ describe('vault recovery publication',()=>{
   const selected=vi.spyOn(FormData.prototype,'get').mockImplementation(name=>name==='backup'?file:name==='password'?'wrong':null);
   await submit(host.querySelector<HTMLInputElement>('input[name="backup"]')!.form!);selected.mockRestore();
   expect(download).not.toHaveBeenCalled();expect(host.textContent).toContain('Could not unlock backup');
+ });
+ it('clears credentials immediately and suppresses publication after unmount',async()=>{
+  let release!:(value:string)=>void;const pending=new Promise<string>(resolve=>{release=resolve;});
+  vi.spyOn(storage,'decryptRecoveryBackup').mockReturnValue(pending);
+  const download=vi.spyOn(storage,'download').mockImplementation(()=>{});
+  await act(async()=>root.render(<VaultGate status={status} isGenerationCurrent={()=>true} onUnlocked={async()=>{}} reconcileStatus={async()=>{}}/>));
+  const input=host.querySelector<HTMLInputElement>('input[name="backup"]')!;const form=input.form!;
+  const secret=form.querySelector<HTMLInputElement>('input[name="password"]')!;secret.value=password;
+  const reset=vi.spyOn(form,'reset');const file=new File(['encrypted'],'recovery.geld');Object.defineProperty(file,'arrayBuffer',{value:async()=>new TextEncoder().encode('encrypted').buffer});
+  const selected=vi.spyOn(FormData.prototype,'get').mockImplementation(name=>name==='backup'?file:name==='password'?password:null);
+  await act(async()=>{form.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));await Promise.resolve();});
+  expect(reset).toHaveBeenCalledOnce();expect(secret.value).toBe('');
+  await act(async()=>root.render(<div/>));await act(async()=>{release(raw);await pending;});
+  expect(download).not.toHaveBeenCalled();selected.mockRestore();
+ });
+ it('invalidates in-flight extraction and resets busy on generation change',async()=>{
+  let release!:(value:string)=>void;const pending=new Promise<string>(resolve=>{release=resolve;});
+  vi.spyOn(storage,'decryptRecoveryBackup').mockReturnValue(pending);const download=vi.spyOn(storage,'download').mockImplementation(()=>{});
+  const gate=(generation:number)=><VaultGate status={{...status,generation}} isGenerationCurrent={()=>true} onUnlocked={async()=>{}} reconcileStatus={async()=>{}}/>;
+  await act(async()=>root.render(gate(1)));
+  const file=new File(['encrypted'],'recovery.geld');Object.defineProperty(file,'arrayBuffer',{value:async()=>new TextEncoder().encode('encrypted').buffer});
+  const selected=vi.spyOn(FormData.prototype,'get').mockImplementation(name=>name==='backup'?file:name==='password'?password:null);
+  await act(async()=>{host.querySelector<HTMLInputElement>('input[name="backup"]')!.form!.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));await Promise.resolve();});
+  await act(async()=>root.render(gate(2)));expect(host.querySelector<HTMLInputElement>('input[name="backup"]')!.form!.querySelector('button')!.disabled).toBe(false);
+  await act(async()=>{release(raw);await pending;});expect(download).not.toHaveBeenCalled();selected.mockRestore();
  });
 });

@@ -35,14 +35,20 @@ export async function loadLedger(generation:number):Promise<Ledger|null> {
   try { return validateLedger(JSON.parse(raw)); }
   catch { throw new LedgerRecoveryRequired(raw); }
 }
+async function withBrowserLedgerLock<T>(work:()=>T):Promise<T> {
+  if(!navigator.locks)throw new Error('Browser storage locking is unavailable. Your data has not been changed.');
+  return navigator.locks.request('geldapp.ledger.v1',work);
+}
 export async function saveLedger(ledger:Ledger,generation:number) {
   const data=serializeLedger(ledger);
-  if(isTauri()) await invoke('save_ledger',{data,generation}); else localStorage.setItem(key,data);
+  if(isTauri()) await invoke('save_ledger',{data,generation}); else await withBrowserLedgerLock(()=>localStorage.setItem(key,data));
 }
-export function restoreBrowserLedger(ledger:Ledger,expected:string) {
+export async function restoreBrowserLedger(ledger:Ledger,expected:string) {
   const data=serializeLedger(ledger);
-  if(localStorage.getItem(key)!==expected)throw new Error('Browser data changed in another tab. Reload and review it before restoring.');
-  localStorage.setItem(key,data);
+  await withBrowserLedgerLock(()=>{
+    if(localStorage.getItem(key)!==expected)throw new Error('Browser data changed in another tab. Reload and review it before restoring.');
+    localStorage.setItem(key,data);
+  });
 }
 export function errorMessage(error:unknown) {
   return error instanceof Error ? error.message : typeof error==='string' ? error : 'An unexpected error occurred.';
@@ -93,8 +99,8 @@ export async function encryptRecoveryBackup(data:string,password:string) {
 }
 export async function decryptRecoveryBackup(raw:string,password:string) {
   if(utf8ByteLength(raw, MAX_BACKUP_BYTES) > MAX_BACKUP_BYTES) throw new Error('Encrypted backup exceeds 42 MB.');
-  const data=JSON.parse(raw);
-  if(data.format!=='geldapp-encrypted'||data.version!==1||data.kdf!=='PBKDF2-SHA256'||data.iterations!==600000) throw new Error('Unsupported encrypted backup.');
+  const data=parseStrictJson(raw) as Record<string,unknown>;
+  if(!data||typeof data!=='object'||data.format!=='geldapp-encrypted'||data.version!==1||data.kdf!=='PBKDF2-SHA256'||data.iterations!==600000||typeof data.salt!=='string'||typeof data.iv!=='string'||typeof data.ciphertext!=='string') throw new Error('Unsupported encrypted backup.');
   try {
     const salt=unbase64(data.salt),iv=unbase64(data.iv);
     if(salt.length!==16||iv.length!==12) throw new Error();
@@ -107,5 +113,5 @@ export async function decryptBackup(raw:string,password:string) {
   const data=await decryptRecoveryBackup(raw,password);
   if(utf8ByteLength(data)>MAX_LEDGER_BYTES)throw new Error('Ledger exceeds 30 MB. Extract a recovery copy to correct it.');
   try { return validateLedger(parseStrictJson(data)); }
-  catch { throw new Error('Could not unlock backup. Check your passphrase and file.'); }
+  catch { throw new Error('Backup authenticated, but its ledger does not meet current validation rules. Lock the vault and use the recovery extractor to correct a copy.'); }
 }

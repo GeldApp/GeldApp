@@ -11,13 +11,13 @@ describe('encrypted recovery copies',()=>{
   expect(encrypted).not.toContain(ledger.transactions[0].note);
   expect(await decryptRecoveryBackup(encrypted,password)).toBe(raw);
   await expect(decryptRecoveryBackup(encrypted,'incorrect password')).rejects.toThrow();
-  await expect(decryptBackup(encrypted,password)).rejects.toThrow();
+  await expect(decryptBackup(encrypted,password)).rejects.toThrow('Backup authenticated');
  });
  it('extracts authenticated duplicate-key backups but never restores them',async()=>{
   const raw=JSON.stringify(demoLedger()).replace('"accounts":','"accounts":[],"accounts":');
   const password='a recovery passphrase';const encrypted=await encryptRecoveryBackup(raw,password);
   expect(await decryptRecoveryBackup(encrypted,password)).toBe(raw);
-  await expect(decryptBackup(encrypted,password)).rejects.toThrow();
+  await expect(decryptBackup(encrypted,password)).rejects.toThrow('recovery extractor');
  });
  it('preserves malformed authenticated data without accepting it as a new ledger',async()=>{
   const raw='{malformed legacy data';const password='a recovery passphrase';
@@ -25,6 +25,10 @@ describe('encrypted recovery copies',()=>{
   expect(encrypted).not.toContain(raw);
   expect(await decryptRecoveryBackup(encrypted,password)).toBe(raw);
   await expect(decryptBackup(encrypted,password)).rejects.toThrow();
+ });
+ it('rejects duplicate envelope keys before deriving a key',async()=>{
+  const raw='{"format":"geldapp-encrypted","format":"geldapp-encrypted","version":1,"kdf":"PBKDF2-SHA256","iterations":600000}';
+  await expect(decryptRecoveryBackup(raw,'unused')).rejects.toThrow('Duplicate JSON object key');
  });
  it('rejects authenticated backup plaintext containing invalid UTF-8',async()=>{
   const password='a recovery passphrase';const salt=crypto.getRandomValues(new Uint8Array(16));const iv=crypto.getRandomValues(new Uint8Array(12));

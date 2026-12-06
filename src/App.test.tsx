@@ -29,7 +29,7 @@ async function submitRecovery(text:string,size?:number,bytes?:Uint8Array) {
  const form=host.querySelector<HTMLInputElement>('input[name="file"]')!.form!;
  try {await act(async()=>{form.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));});} finally {get.mockRestore();}
 }
-beforeEach(()=>{(globalThis as typeof globalThis & {IS_REACT_ACT_ENVIRONMENT:boolean}).IS_REACT_ACT_ENVIRONMENT=true;native.enabled=false;native.browserPreview=false;native.raw='';native.calls=[];localStorage.clear();host=document.createElement('div');document.body.appendChild(host);root=createRoot(host);});
+beforeEach(()=>{(globalThis as typeof globalThis & {IS_REACT_ACT_ENVIRONMENT:boolean}).IS_REACT_ACT_ENVIRONMENT=true;Object.defineProperty(navigator,'locks',{configurable:true,value:{request:async (_name:string,work:()=>unknown)=>work()}});native.enabled=false;native.browserPreview=false;native.raw='';native.calls=[];localStorage.clear();host=document.createElement('div');document.body.appendChild(host);root=createRoot(host);});
 afterEach(async()=>{await act(async()=>root.unmount());host.remove();vi.restoreAllMocks();vi.unstubAllGlobals();});
 
 describe('ledger changes in the workspace',()=>{

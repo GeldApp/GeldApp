@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { MAX_BACKUP_BYTES, MAX_LEDGER_BYTES, utf8ByteLength, validateLedger, type Ledger } from './domain';
 import { decryptRecoveryBackup, download, encryptRecoveryBackup, errorMessage, readUtf8File, restoreBrowserLedger, saveLedger, vaultActivity } from './storage';
 import { parseStrictJson } from './strict-json';
@@ -11,7 +11,7 @@ async function restoreCorrectedLedger(form:HTMLFormElement,generation:number=0,i
  if(utf8ByteLength(text)>MAX_LEDGER_BYTES)throw new Error('Ledger exceeds 30 MB.');
  const ledger=validateLedger(parseStrictJson(text));
  if(!isCurrent())throw new Error('The vault session ended.');
- if(browserSnapshot!==undefined)restoreBrowserLedger(ledger,browserSnapshot);else await saveLedger(ledger,generation);
+ if(browserSnapshot!==undefined)await restoreBrowserLedger(ledger,browserSnapshot);else await saveLedger(ledger,generation);
  return ledger;
 }
 
@@ -39,7 +39,7 @@ export function Recovery({raw,generation,isCurrent,onRestored,onLock}:{raw:strin
  async function authorize() {if(!isCurrent())throw new Error('The vault session ended.');await vaultActivity(generation);if(!isCurrent())throw new Error('The vault session ended.');}
  async function backup(event:FormEvent<HTMLFormElement>) {
   event.preventDefault();setError('');setBusy(true);
-  try { const f=new FormData(event.currentTarget); const password=String(f.get('password')); if(password!==f.get('confirm')) throw new Error('Passphrases do not match.'); const encrypted=await encryptRecoveryBackup(raw,password);await authorize();if(!isCurrent())return;download('GeldApp-recovery.geld',encrypted);setMessage('Encrypted recovery backup downloaded. Keep it and its passphrase safe.'); }
+  try { const f=new FormData(event.currentTarget); const password=String(f.get('password')); if(password!==f.get('confirm')) throw new Error('Passphrases do not match.'); const encrypted=await encryptRecoveryBackup(raw,password);await authorize();if(!isCurrent())return;download('GeldApp-recovery.geld',encrypted);setMessage('Encrypted recovery backup download requested. Keep it and its passphrase safe.'); }
   catch(e) { if(isCurrent())setError(errorMessage(e)); } finally { if(isCurrent())setBusy(false); }
  }
  async function restore(event:FormEvent<HTMLFormElement>) {
@@ -61,12 +61,15 @@ export function Recovery({raw,generation,isCurrent,onRestored,onLock}:{raw:strin
  </section></main>;
 }
 
-export function RecoveryExtractor({isCurrent=()=>true}:{isCurrent?:()=>boolean}) {
+export function RecoveryExtractor({isCurrent=()=>true,authorize=async()=>true}:{isCurrent?:()=>boolean;authorize?:()=>Promise<boolean>}) {
  const [error,setError]=useState('');const [message,setMessage]=useState('');const [busy,setBusy]=useState(false);
+ const alive=useRef(false);
+ useLayoutEffect(()=>{alive.current=true;return()=>{alive.current=false;};},[]);
  async function extract(event:FormEvent<HTMLFormElement>) {
-  event.preventDefault();setError('');setBusy(true);
-  try {const f=new FormData(event.currentTarget);const file=f.get('backup');if(!(file instanceof File)||!file.size)throw new Error('Choose an encrypted recovery copy.');if(file.size>MAX_BACKUP_BYTES)throw new Error('Encrypted backup exceeds 42 MB.');const data=await decryptRecoveryBackup(await readUtf8File(file),String(f.get('password')));if(!isCurrent())return;download('GeldApp-recovery.json',data);setMessage('Unencrypted recovery JSON downloaded. Store and delete it securely.');}
-  catch(e) {if(isCurrent())setError(errorMessage(e));} finally {if(isCurrent())setBusy(false);}
+  event.preventDefault();const form=event.currentTarget;const f=new FormData(form);const file=f.get('backup');let password=String(f.get('password')||'');form.reset();f.delete('password');f.delete('backup');setError('');setMessage('');setBusy(true);
+  const current=()=>alive.current&&isCurrent();
+  try {if(!(file instanceof File)||!file.size)throw new Error('Choose an encrypted recovery copy.');if(file.size>MAX_BACKUP_BYTES)throw new Error('Encrypted backup exceeds 42 MB.');const text=await readUtf8File(file);if(!current())return;const pending=decryptRecoveryBackup(text,password);password='';const data=await pending;if(!current()||!await authorize()||!current())return;download('GeldApp-recovery.json',data);setMessage('Unencrypted recovery JSON download requested. Store and delete it securely.');}
+  catch(e) {if(current())setError(errorMessage(e));} finally {password='';if(current())setBusy(false);}
  }
  return <details><summary>Extract an encrypted recovery copy</summary><p>This downloads unencrypted financial data. Store and delete the JSON securely.</p><form onSubmit={extract}><label className="field"><span>Encrypted recovery copy</span><input name="backup" type="file" accept=".geld,application/json" required/></label><label className="field"><span>Recovery copy passphrase</span><input name="password" type="password" required autoComplete="off"/></label><button className="button secondary full-width" disabled={busy}>Decrypt and download JSON</button></form>{error&&<p className="form-error" role="alert">{error}</p>}{message&&<p role="status">{message}</p>}</details>;
 }
