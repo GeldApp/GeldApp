@@ -1258,7 +1258,11 @@ fn parse_response(
         .find(|segment| segment.segment_type() == "HNHBK")
         .expect("presence checked");
     let resp_num = hnhbk.deg(4).get_str(0);
-    let response_dialog_id = hnhbk.deg(3).get_str(0);
+    let dialog_group = hnhbk.deg(3);
+    let response_dialog_id = match dialog_group.0.as_slice() {
+        [parser::DataElement::Text(id)] if !id.is_empty() => id,
+        _ => return Err(FinTSError::Parse("Invalid FinTS response dialog ID".into())),
+    };
     let hnhbs = outer_segments
         .iter()
         .find(|segment| segment.segment_type() == "HNHBS")
@@ -1270,8 +1274,7 @@ fn parse_response(
             "FinTS response message number does not match the request envelope".into(),
         ));
     }
-    if response_dialog_id.is_empty()
-        || (request_dialog_id.is_assigned() && response_dialog_id != request_dialog_id.as_str())
+    if request_dialog_id.is_assigned() && response_dialog_id != request_dialog_id.as_str()
     {
         return Err(FinTSError::Parse(
             "FinTS response dialog does not match the request".into(),
@@ -1505,6 +1508,19 @@ mod envelope_tests {
             .replace("+300+0+1", "+300+different+1")
             .into_bytes();
         assert!(parse_response(&other_dialog, 1, &DialogId::new("expected")).is_err());
+    }
+
+    #[test]
+    fn requires_one_textual_dialog_id() {
+        for id in ["DIALOG", "0"] {
+            let message = format!("HNHBK:1:3+0+300+{id}+1'HIRMG:2:2+9010::Error'HNHBS:3:1+1'");
+            assert!(parse(message.as_bytes()).is_ok());
+        }
+        for id in ["DIALOG:OTHER", "DIALOG:", "DIALOG:@1@X", "@6@DIALOG", ""] {
+            let message = format!("HNHBK:1:3+0+300+{id}+1'HIRMG:2:2+9010::Error'HNHBS:3:1+1'");
+            assert!(parse(message.as_bytes()).is_err(), "{id:?}");
+            assert!(parse_response(message.as_bytes(), 1, &DialogId::new("DIALOG")).is_err());
+        }
     }
 
     #[test]

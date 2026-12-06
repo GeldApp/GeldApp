@@ -241,7 +241,11 @@ pub(crate) fn parse_hiupd(seg: &RawSegment) -> Option<SepaAccount> {
 
     let owner = read_opt_str(seg, 6, 0).or_else(|| read_opt_str(seg, 7, 0));
     let product_name = read_opt_str(seg, 8, 0).or_else(|| read_opt_str(seg, 9, 0));
-    let currency = read_opt_str(seg, 5, 0);
+    let currency_group = seg.deg(5);
+    let currency = match currency_group.0.as_slice() {
+        [crate::parser::DataElement::Text(value)] if !value.is_empty() => value.as_str(),
+        _ => return None,
+    };
 
     Some(SepaAccount {
         iban: Iban::new(iban),
@@ -251,7 +255,7 @@ pub(crate) fn parse_hiupd(seg: &RawSegment) -> Option<SepaAccount> {
         blz: Blz::new(blz),
         owner,
         product_name,
-        currency: currency.map(Currency::new),
+        currency: Some(Currency::new(currency)),
     })
 }
 
@@ -1042,6 +1046,10 @@ mod tests {
     fn hiupd_binds_only_the_designated_german_iban_to_the_domestic_account() {
         let valid = "HIUPD:1:6+532013000::280:37040044+DE89370400440532013000+customer++EUR+Owner++Product'";
         let account = parse_hiupd(&parse_segment(valid)).unwrap();
+        for currency in ["EUR:USD", "EUR:", "EUR:@3@USD", "@3@EUR", ""] {
+            let segment = valid.replace("++EUR+", &format!("++{currency}+"));
+            assert!(parse_hiupd(&parse_segment(&segment)).is_none(), "{currency:?}");
+        }
         assert_eq!(account.iban.as_str(), "DE89370400440532013000");
         assert_eq!(account.account_number, "532013000");
         assert!(account.sub_account.is_empty());

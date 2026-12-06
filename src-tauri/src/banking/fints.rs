@@ -353,6 +353,13 @@ fn validate_mt940_account(data: &[u8], account: &Account) -> Result<(), Connecto
     if data.is_empty() {
         return Ok(());
     }
+    if data
+        .iter()
+        .enumerate()
+        .any(|(i, byte)| *byte == b'\r' && data.get(i + 1) != Some(&b'\n'))
+    {
+        return Err(ConnectorError::OtherFailure);
+    }
     let (text, _, errors) = encoding_rs::WINDOWS_1252.decode(data);
     if errors {
         return Err(ConnectorError::OtherFailure);
@@ -407,6 +414,13 @@ fn parse_booked_transactions(
     if data.is_empty() {
         return Ok(Vec::new());
     }
+    if data
+        .iter()
+        .enumerate()
+        .any(|(i, byte)| *byte == b'\r' && data.get(i + 1) != Some(&b'\n'))
+    {
+        return Err(ConnectorError::OtherFailure);
+    }
     let (text, _, had_errors) = encoding_rs::WINDOWS_1252.decode(data);
     if had_errors {
         return Err(ConnectorError::OtherFailure);
@@ -434,6 +448,9 @@ fn parse_booked_transactions(
             return Err(ConnectorError::OtherFailure);
         }
         for mut entry in statement.statement_lines {
+            if entry.funds_code.as_deref().is_some_and(|code| code != "R") {
+                return Err(ConnectorError::OtherFailure);
+            }
             entry.entry_date = entry_dates.next().ok_or(ConnectorError::OtherFailure)?;
             let bank_ref = entry.bank_ref.as_deref().unwrap_or_default();
             if bank_ref.trim().is_empty() {
@@ -541,6 +558,17 @@ fn mt940_parser_input(text: &str) -> Result<String, ConnectorError> {
                 parser_input.push_str(&field[10..]);
             } else {
                 parser_input.push_str(&field[6..]);
+            }
+        } else if let Some(field) = line.strip_prefix(":60F:") {
+            // German MT940 permits an unknown opening date on the first statement.
+            // The parser requires a calendar date, which is not used for transactions.
+            if field.as_bytes().get(1..7) == Some(b"000000") {
+                parser_input.push_str(":60F:");
+                parser_input.push_str(&field[..1]);
+                parser_input.push_str("000101");
+                parser_input.push_str(&field[7..]);
+            } else {
+                parser_input.push_str(line);
             }
         } else {
             parser_input.push_str(line);
@@ -1118,6 +1146,40 @@ mod fints_rs_adapter_tests {
             result[0].booked_on,
             NaiveDate::from_ymd_opt(2024, 2, 29).unwrap()
         );
+    }
+
+    #[test]
+    fn validates_newlines_funds_codes_and_opening_date_sentinel() {
+        let statement = ":20:REF\r\n:25:12345678/12345678\r\n:28C:1\r\n\
+:60F:C000000EUR100,00\r\n:61:2412310229DR1,00NMSCREF//BANK\r\n\
+:62F:C241231EUR99,00\r\n";
+        let rows = parse_booked_transactions(&test_account_id(), statement.as_bytes()).unwrap();
+        assert_eq!(
+            rows[0].booked_on,
+            NaiveDate::from_ymd_opt(2024, 2, 29).unwrap()
+        );
+        for invalid in [
+            statement.replace("\r\n:61:", "\r:61:"),
+            statement.replace("0229DR1", "0229DD1"),
+            statement.replace("0229DR1", "0229Dr1"),
+            statement.replace(":60F:C000000", ":60M:C000000"),
+            statement.replace(":60F:C000000", ":60F:C000001"),
+            statement.replace(":61:241231", ":61:000000"),
+            statement.replace(":62F:C241231", ":62F:C000000"),
+        ] {
+            assert_eq!(
+                parse_booked_transactions(&test_account_id(), invalid.as_bytes()),
+                Err(ConnectorError::OtherFailure),
+                "{invalid:?}"
+            );
+        }
+        let no_funds_code = statement.replace("0229DR1", "0229D1");
+        assert!(parse_booked_transactions(&test_account_id(), no_funds_code.as_bytes()).is_ok());
+        assert!(parse_booked_transactions(
+            &test_account_id(),
+            statement.replace("\r\n", "\n").as_bytes()
+        )
+        .is_ok());
     }
 
     #[test]
