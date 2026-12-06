@@ -1,11 +1,13 @@
 use serde::Serialize;
 use std::{path::PathBuf, sync::Arc};
 use tauri::{Emitter, Manager};
+use tauri_plugin_dialog::DialogExt;
 use zeroize::Zeroizing;
 
 #[cfg(all(feature = "e2e", not(debug_assertions)))]
 compile_error!("The e2e WebDriver server may only be built in debug mode.");
 
+mod recovery;
 mod vault;
 use vault::VaultSession;
 
@@ -210,6 +212,66 @@ async fn vault_activity(
 }
 
 #[tauri::command]
+async fn begin_recovery(
+    state: tauri::State<'_, VaultState>,
+    generation: u32,
+) -> Result<u32, String> {
+    state.0.begin_recovery(generation)
+}
+
+#[tauri::command]
+async fn cancel_recovery(state: tauri::State<'_, VaultState>, id: u32) -> Result<(), String> {
+    state.0.cancel_recovery(id);
+    Ok(())
+}
+
+#[tauri::command]
+async fn extract_recovery(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, VaultState>,
+    generation: u32,
+    id: u32,
+    passphrase: String,
+) -> Result<bool, String> {
+    let session = state.0.clone();
+    let passphrase = Zeroizing::new(passphrase);
+    blocking(move || {
+        recovery::extract(
+            &session,
+            generation,
+            id,
+            passphrase,
+            || {
+                app.dialog()
+                    .file()
+                    .set_title("Select encrypted recovery copy")
+                    .add_filter("GeldApp backup", &["geld"])
+                    .blocking_pick_file()
+                    .map(|path| {
+                        path.into_path()
+                            .map_err(|_| "Could not use selected recovery copy.".to_string())
+                    })
+                    .transpose()
+            },
+            || {
+                app.dialog()
+                    .file()
+                    .set_title("Save unencrypted recovery JSON")
+                    .set_file_name("GeldApp-recovery.json")
+                    .add_filter("JSON", &["json"])
+                    .blocking_save_file()
+                    .map(|path| {
+                        path.into_path()
+                            .map_err(|_| "Could not use selected recovery destination.".to_string())
+                    })
+                    .transpose()
+            },
+        )
+    })
+    .await?
+}
+
+#[tauri::command]
 async fn load_ledger(
     app: tauri::AppHandle,
     state: tauri::State<'_, VaultState>,
@@ -286,7 +348,7 @@ pub fn run() {
     #[cfg(feature = "e2e")]
     eprintln!("GELDAPP_E2E phase=run-entry");
 
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
     #[cfg(feature = "e2e")]
     let builder = builder
         .plugin(tauri_plugin_wdio::init())
@@ -346,6 +408,9 @@ pub fn run() {
         save_ledger,
         set_vault_biometric,
         vault_activity,
+        begin_recovery,
+        cancel_recovery,
+        extract_recovery,
     ]);
 
     #[cfg(feature = "e2e")]
@@ -362,6 +427,9 @@ pub fn run() {
         save_ledger,
         set_vault_biometric,
         vault_activity,
+        begin_recovery,
+        cancel_recovery,
+        extract_recovery,
         e2e_os_event,
     ]);
 

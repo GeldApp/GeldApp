@@ -57,7 +57,7 @@ References: [Apple Safari 16.4 release notes](https://developer.apple.com/docume
 - Browser preview uses localStorage without encryption. Do not enter personal financial data in the browser preview.
 - Explicit legacy migration selects one of `ledger.json`, `ledger.previous.json`, or `ledger.next.json`. It leaves every plaintext copy in place for manual review and cleanup after verifying the vault.
 - Portable passphrase-encrypted backup and restore: AES-256-GCM, random 96-bit IV and 128-bit salt, PBKDF2-SHA256 with 600,000 iterations. Authentication failures do not replace the current ledger.
-- If an authenticated vault needs recovery, download its encrypted recovery copy, lock the vault, and select that copy with its passphrase under “Extract an encrypted recovery copy” on the locked screen. The extracted JSON is unencrypted financial data: store and delete it securely. Keep the original vault and recovery copy, edit a separate JSON copy, then unlock and restore the validated correction.
+- If an authenticated vault needs recovery, download its encrypted recovery copy, lock the vault, and select that copy with its passphrase under “Extract an encrypted recovery copy” on the locked screen. In the native app, approve a destination for one unencrypted save; an approved save may finish after the vault locks. Existing destination files are not replaced. The extracted JSON is unencrypted financial data: store and delete it securely; deleting a file does not guarantee secure erasure. Keep the original vault and recovery copy, edit a separate JSON copy, then unlock and restore the validated correction.
 - Keyboard navigation, dialog focus trap, reduced-motion support, responsive layouts.
 
 ## Prototype boundaries

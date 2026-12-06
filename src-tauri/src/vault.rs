@@ -101,6 +101,8 @@ struct SessionState {
     last_activity: Instant,
     key: Option<Zeroizing<[u8; 32]>>,
     pending_lock_event: Option<LockEvent>,
+    recovery_sequence: u32,
+    pending_recovery: Option<(u32, bool)>,
 }
 
 impl SessionState {
@@ -115,6 +117,8 @@ impl SessionState {
             last_activity: Instant::now(),
             key: None,
             pending_lock_event: None,
+            recovery_sequence: 0,
+            pending_recovery: None,
         }
     }
 }
@@ -157,6 +161,64 @@ impl VaultSession {
             .lock()
             .map(|state| state.generation)
             .unwrap_or(u32::MAX)
+    }
+
+    pub fn begin_recovery(&self, generation: u32) -> Result<u32, String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "Vault session is unavailable".to_string())?;
+        check_state(&state, generation)?;
+        if state.key.is_some() {
+            return Err("Lock the vault before extracting a recovery copy.".into());
+        }
+        if state.pending_recovery.is_some() {
+            return Err("A recovery attempt is already in progress.".into());
+        }
+        state.recovery_sequence = state
+            .recovery_sequence
+            .checked_add(1)
+            .ok_or_else(|| "Recovery attempts are exhausted for this session.".to_string())?;
+        let id = state.recovery_sequence;
+        state.pending_recovery = Some((id, false));
+        Ok(id)
+    }
+
+    pub fn start_recovery(&self, generation: u32, id: u32) -> Result<(), String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "Vault session is unavailable".to_string())?;
+        check_state(&state, generation)?;
+        if state.key.is_some() || state.pending_recovery != Some((id, false)) {
+            return Err("Recovery attempt is no longer available.".into());
+        }
+        state.pending_recovery = Some((id, true));
+        Ok(())
+    }
+
+    pub fn cancel_recovery(&self, id: u32) {
+        if let Ok(mut state) = self.state.lock() {
+            if state
+                .pending_recovery
+                .is_some_and(|(pending, _)| pending == id)
+            {
+                state.pending_recovery = None;
+            }
+        }
+    }
+
+    pub fn issue_recovery(&self, generation: u32, id: u32) -> Result<(), String> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "Vault session is unavailable".to_string())?;
+        check_state(&state, generation)?;
+        if state.key.is_some() || state.pending_recovery != Some((id, true)) {
+            return Err("Recovery attempt was cancelled or the vault session changed.".into());
+        }
+        state.pending_recovery = None;
+        Ok(())
     }
 
     pub fn record_activity(&self, generation: u32) -> Result<(), String> {
@@ -292,6 +354,7 @@ impl VaultSession {
             .lock()
             .map_err(|_| "Vault session is unavailable".to_string())?;
         check_state(&state, expected)?;
+        state.pending_recovery = None;
         state.key = Some(key);
         state.lock_reason = None;
         state.last_activity = Instant::now();
@@ -713,6 +776,7 @@ fn check_state(state: &SessionState, expected: u32) -> Result<(), String> {
 fn lock_state(state: &mut SessionState, reason: &str) -> LockEvent {
     state.generation = state.generation.wrapping_add(1);
     state.key = None;
+    state.pending_recovery = None;
     state.lock_reason = Some(reason.to_owned());
     state.pending_lock_event = None;
     LockEvent {
