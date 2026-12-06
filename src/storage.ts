@@ -1,5 +1,6 @@
 import { isTauri, invoke } from '@tauri-apps/api/core';
 import { MAX_BACKUP_BYTES, MAX_LEDGER_BYTES, utf8ByteLength, validateLedger, type Ledger } from './domain';
+import { parseStrictJson } from './strict-json';
 
 const key='geldapp.ledger.v1';
 export type BiometricSigningEntitlements={application_identifier:boolean;keychain_access_groups:boolean;application_groups:boolean};
@@ -37,6 +38,14 @@ export async function loadLedger(generation:number):Promise<Ledger|null> {
 export async function saveLedger(ledger:Ledger,generation:number) {
   const data=serializeLedger(ledger);
   if(isTauri()) await invoke('save_ledger',{data,generation}); else localStorage.setItem(key,data);
+}
+export function restoreBrowserLedger(ledger:Ledger,expected:string) {
+  const data=serializeLedger(ledger);
+  if(localStorage.getItem(key)!==expected)throw new Error('Browser data changed in another tab. Reload and review it before restoring.');
+  localStorage.setItem(key,data);
+}
+export function errorMessage(error:unknown) {
+  return error instanceof Error ? error.message : typeof error==='string' ? error : 'An unexpected error occurred.';
 }
 export async function setupVault(passphrase:string,ledger:Ledger,generation:number) {
   const data=serializeLedger(ledger);
@@ -92,12 +101,12 @@ export async function decryptRecoveryBackup(raw:string,password:string) {
     if(salt.length!==16||iv.length!==12) throw new Error();
     const key=await derive(password,salt,['decrypt']);
     const decrypted=await crypto.subtle.decrypt({name:'AES-GCM',iv},key,unbase64(data.ciphertext));
-    if(decrypted.byteLength > MAX_LEDGER_BYTES) throw new Error();
     return new TextDecoder('utf-8',{fatal:true}).decode(decrypted);
   } catch { throw new Error('Could not unlock backup. Check your passphrase and file.'); }
 }
 export async function decryptBackup(raw:string,password:string) {
   const data=await decryptRecoveryBackup(raw,password);
-  try { return validateLedger(JSON.parse(data)); }
+  if(utf8ByteLength(data)>MAX_LEDGER_BYTES)throw new Error('Ledger exceeds 30 MB. Extract a recovery copy to correct it.');
+  try { return validateLedger(parseStrictJson(data)); }
   catch { throw new Error('Could not unlock backup. Check your passphrase and file.'); }
 }

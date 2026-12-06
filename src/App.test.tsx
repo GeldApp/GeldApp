@@ -121,6 +121,27 @@ describe('ledger changes in the workspace',()=>{
   expect(host.querySelector('[role="alert"]')?.textContent).toContain('valid UTF-8');
   expect(localStorage.getItem('geldapp.ledger.v1')).toBe(raw);expect(setItem).not.toHaveBeenCalled();
  });
+ it('does not overwrite browser data changed after recovery began',async()=>{
+  localStorage.setItem('geldapp.ledger.v1','{broken');await mount();
+  const newer=JSON.stringify(demoLedger());localStorage.setItem('geldapp.ledger.v1',newer);
+  await submitRecovery(JSON.stringify(demoLedger()));
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('changed in another tab');
+  expect(localStorage.getItem('geldapp.ledger.v1')).toBe(newer);
+ });
+ it.each([false,true])('rejects duplicate keys in corrected recovery data (native=%s)',async isNative=>{
+  const raw='{broken';native.enabled=isNative;native.raw=raw;if(!isNative)localStorage.setItem('geldapp.ledger.v1',raw);await mount();
+  const corrected=JSON.stringify(demoLedger()).replace('"accounts":','"accounts":[],"accounts":');
+  await submitRecovery(corrected);
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('Duplicate JSON object key');
+  expect(native.calls).not.toContain('save_ledger');
+  if(!isNative)expect(localStorage.getItem('geldapp.ledger.v1')).toBe(raw);
+ });
+ it('shows native string rejection from the recovery exporter',async()=>{
+  const legacy=demoLedger();legacy.transactions[0].note='x'.repeat(MAX_TEXT_BYTES+1);
+  native.enabled=true;native.raw=JSON.stringify(legacy);native.exportJson=async()=>{throw 'Downloads unavailable';};
+  await mount();await click(button('Download unencrypted JSON'));
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('Downloads unavailable');
+ });
  it('preserves browser data on save failure and permits editing after a successful restore',async()=>{
   const legacy=demoLedger();legacy.transactions[0].note='x'.repeat(MAX_TEXT_BYTES+1);
   const raw=JSON.stringify(legacy);localStorage.setItem('geldapp.ledger.v1',raw);await mount();

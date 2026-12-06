@@ -2,7 +2,8 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Fingerprint, LockKeyhole, ShieldCheck } from 'lucide-react';
 import { demoLedger } from './demo';
 import { MAX_LEDGER_BYTES, validateLedger } from './domain';
-import { migrateLegacyVault, readUtf8File, recoverPreviousVault, setupVault, unlockBiometric, unlockVault, type VaultStatus } from './storage';
+import { errorMessage, migrateLegacyVault, readUtf8File, recoverPreviousVault, setupVault, unlockBiometric, unlockVault, type VaultStatus } from './storage';
+import { parseStrictJson } from './strict-json';
 import { defaultDataProtectionGroupDeclared } from './biometric-status';
 import { RecoveryExtractor } from './Recovery';
 import './vault.css';
@@ -28,7 +29,7 @@ export function VaultGate({status,onUnlocked,isGenerationCurrent,reconcileStatus
     if(corrected) {
      if(!correctedFile||!correctedFile.size)throw new Error('Choose a corrected JSON ledger.');
      if(correctedFile.size>MAX_LEDGER_BYTES)throw new Error('Ledger exceeds 30 MB.');
-     const ledger=validateLedger(JSON.parse(await readUtf8File(correctedFile)));
+     const ledger=validateLedger(parseStrictJson(await readUtf8File(correctedFile)));
      if(!current())return;
      await setupVault(secret,ledger,generation);
     } else await migrateLegacyVault(secret,source,generation);
@@ -38,19 +39,19 @@ export function VaultGate({status,onUnlocked,isGenerationCurrent,reconcileStatus
    }
    secret='';confirmation='';if(!current())return;
    await onUnlocked(generation);
-  } catch(e) {secret='';confirmation='';if(current()){await reconcileStatus().catch(()=>{});if(current())setError((e as Error).message||'Could not unlock vault.');}}
+  } catch(e) {secret='';confirmation='';if(current()){await reconcileStatus().catch(()=>{});if(current())setError(errorMessage(e));}}
   finally {secret='';confirmation='';if(current())setBusy(false);}
  }
  async function biometric() {
   const generation=status.generation;const operation=++attempt.current;const current=()=>operation===attempt.current&&isGenerationCurrent(generation);setError('');setBusy(true);
   try { await unlockBiometric(generation);if(!current())return;await onUnlocked(generation); }
-  catch(e) {if(current()){await reconcileStatus().catch(()=>{});if(current())setError((e as Error).message||'Biometric authorization failed. Use your passphrase.');}}
+  catch(e) {if(current()){await reconcileStatus().catch(()=>{});if(current())setError(errorMessage(e));}}
   finally {if(current())setBusy(false);}
  }
  async function recover() {
   const generation=status.generation;const operation=++attempt.current;const current=()=>operation===attempt.current&&isGenerationCurrent(generation);let secret=passphrase;setPassphrase('');setError('');setBusy(true);
   try { await recoverPreviousVault(secret,generation);secret='';if(!current())return;setConfirmRecovery(false);await onUnlocked(generation); }
-  catch(e) {secret='';if(current()){await reconcileStatus().catch(()=>{});if(current())setError((e as Error).message||'Could not recover previous vault.');}}
+  catch(e) {secret='';if(current()){await reconcileStatus().catch(()=>{});if(current())setError(errorMessage(e));}}
   finally {secret='';if(current())setBusy(false);}
  }
  const initial=!status.vault_exists;
