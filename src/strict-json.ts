@@ -1,13 +1,19 @@
 // Scan the original text before JSON.parse can discard duplicate object members.
 export function parseStrictJson(text:string):unknown {
+ const maxDepth=128;
  const objects:(Set<string>|null)[]=[];
  const tokens=/"(?:\\.|[^"\\])*"|[{}\[\]]/g;
  let match:RegExpExecArray|null;
  while((match=tokens.exec(text))) {
   const token=match[0];
-  if(token==='{')objects.push(new Set());
-  else if(token==='[')objects.push(null);
-  else if(token==='}'||token===']')objects.pop();
+  if(token==='{'||token==='[') {
+   if(objects.length>=maxDepth)throw new Error('JSON nesting exceeds 128 levels.');
+   objects.push(token==='{'?new Set():null);
+  }
+  else if(token==='}'||token===']') {
+   if(!objects.length||(token==='}' ? objects[objects.length-1]===null : objects[objects.length-1]!==null))throw new Error('Invalid JSON nesting.');
+   objects.pop();
+  }
   else {
    let next=tokens.lastIndex;
    while(next<text.length&&/\s/.test(text[next]))next++;

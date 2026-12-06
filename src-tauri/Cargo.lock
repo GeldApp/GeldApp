@@ -1260,6 +1260,7 @@ dependencies = [
  "block2",
  "fs2",
  "getrandom 0.4.3",
+ "libc",
  "objc2-app-kit",
  "objc2-foundation",
  "pbkdf2",

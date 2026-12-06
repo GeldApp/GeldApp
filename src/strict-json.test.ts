@@ -9,4 +9,9 @@ describe('strict JSON',()=>{
  it('allows the same key in distinct objects and punctuation in strings',()=>{
   expect(parseStrictJson('{"x":[{"a":"}:"},{"a":2}]}')).toEqual({x:[{a:'}:'},{a:2}]});
  });
+ it('bounds nesting before allocating unbounded object sets and rejects malformed nesting',()=>{
+  expect(parseStrictJson('['.repeat(128)+'0'+']'.repeat(128))).toBeDefined();
+  for(const text of ['['.repeat(129)+'0'+']'.repeat(129),'{'.repeat(129),'{]',']','{"a":1'])
+   expect(()=>parseStrictJson(text)).toThrow();
+ });
 });

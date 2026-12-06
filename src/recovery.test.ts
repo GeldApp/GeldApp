@@ -30,6 +30,13 @@ describe('encrypted recovery copies',()=>{
   const raw='{"format":"geldapp-encrypted","format":"geldapp-encrypted","version":1,"kdf":"PBKDF2-SHA256","iterations":600000}';
   await expect(decryptRecoveryBackup(raw,'unused')).rejects.toThrow('Duplicate JSON object key');
  });
+ it('rejects positional and extra envelope fields before authentication',async()=>{
+  const raw=await encryptRecoveryBackup('legacy','a recovery passphrase');
+  const envelope=JSON.parse(raw);
+  for(const invalid of [{...envelope,extra:true},Object.values(envelope),(({salt,...rest})=>rest)(envelope)])
+   await expect(decryptRecoveryBackup(JSON.stringify(invalid),'wrong password')).rejects.toThrow('Unsupported encrypted backup');
+  expect(await decryptRecoveryBackup(raw,'a recovery passphrase')).toBe('legacy');
+ });
  it('rejects authenticated backup plaintext containing invalid UTF-8',async()=>{
   const password='a recovery passphrase';const salt=crypto.getRandomValues(new Uint8Array(16));const iv=crypto.getRandomValues(new Uint8Array(12));
   const material=await crypto.subtle.importKey('raw',new TextEncoder().encode(password),'PBKDF2',false,['deriveKey']);

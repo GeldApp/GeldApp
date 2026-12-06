@@ -197,6 +197,18 @@ impl VaultSession {
         Ok(())
     }
 
+    pub fn check_recovery(&self, generation: u32, id: u32) -> Result<(), String> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| "Vault session is unavailable".to_string())?;
+        check_state(&state, generation)?;
+        if state.key.is_some() || state.pending_recovery != Some((id, true)) {
+            return Err("Recovery attempt was cancelled or the vault session changed.".into());
+        }
+        Ok(())
+    }
+
     pub fn cancel_recovery(&self, id: u32) {
         if let Ok(mut state) = self.state.lock() {
             if state

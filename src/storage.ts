@@ -100,7 +100,7 @@ export async function encryptRecoveryBackup(data:string,password:string) {
 export async function decryptRecoveryBackup(raw:string,password:string) {
   if(utf8ByteLength(raw, MAX_BACKUP_BYTES) > MAX_BACKUP_BYTES) throw new Error('Encrypted backup exceeds 42 MB.');
   const data=parseStrictJson(raw) as Record<string,unknown>;
-  if(!data||typeof data!=='object'||data.format!=='geldapp-encrypted'||data.version!==1||data.kdf!=='PBKDF2-SHA256'||data.iterations!==600000||typeof data.salt!=='string'||typeof data.iv!=='string'||typeof data.ciphertext!=='string') throw new Error('Unsupported encrypted backup.');
+  if(!data||typeof data!=='object'||Array.isArray(data)||Object.keys(data).length!==7||data.format!=='geldapp-encrypted'||data.version!==1||data.kdf!=='PBKDF2-SHA256'||data.iterations!==600000||typeof data.salt!=='string'||typeof data.iv!=='string'||typeof data.ciphertext!=='string') throw new Error('Unsupported encrypted backup.');
   try {
     const salt=unbase64(data.salt),iv=unbase64(data.iv);
     if(salt.length!==16||iv.length!==12) throw new Error();
