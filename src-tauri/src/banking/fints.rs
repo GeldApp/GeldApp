@@ -377,7 +377,7 @@ fn validate_mt940_account(data: &[u8], account: &Account) -> Result<(), Connecto
                 && iban.starts_with("DE")
                 && iban.as_bytes()[2..].iter().all(u8::is_ascii_digit)
                 && value.split_once('/').is_some_and(|(bank, number)| {
-                    (bank == &iban[4..12] || bank == account.bic())
+                    bank == &iban[4..12]
                         && !number.is_empty()
                         && number.len() <= 10
                         && number.bytes().all(|byte| byte.is_ascii_digit())
@@ -433,9 +433,32 @@ fn parse_booked_transactions(
         cleaned.push_str(line);
         cleaned.push_str("\r\n");
     }
+    validate_mt940_sequence(&cleaned)?;
+    let mut unstructured_999 = Vec::new();
+    let mut in_entry = false;
+    for line in cleaned.lines() {
+        if line.starts_with(":61:") {
+            unstructured_999.push(false);
+            in_entry = true;
+        } else if in_entry && line.starts_with(":86:999") {
+            if let Some(last) = unstructured_999.last_mut() {
+                *last = true;
+            }
+        } else if line.starts_with(':') && !line.starts_with(":86:") {
+            in_entry = false;
+        }
+    }
+    let mut unstructured_999 = unstructured_999.into_iter();
     let entry_dates = mt940_entry_dates(&cleaned)?;
     let parser_input = mt940_parser_input(&cleaned)?;
     let statements = mt940::parse_mt940(&parser_input).map_err(|_| ConnectorError::OtherFailure)?;
+    for pair in statements.windows(2) {
+        if pair[0].closing_balance.is_intermediate
+            && pair[0].closing_balance != pair[1].opening_balance
+        {
+            return Err(ConnectorError::OtherFailure);
+        }
+    }
     let mut entry_dates = entry_dates.into_iter();
     let mut transactions = Vec::new();
     let mut ids = HashSet::new();
@@ -447,6 +470,9 @@ fn parse_booked_transactions(
             return Err(ConnectorError::OtherFailure);
         }
         for mut entry in statement.statement_lines {
+            let is_unstructured_999 = unstructured_999
+                .next()
+                .ok_or(ConnectorError::OtherFailure)?;
             if entry.funds_code.as_deref().is_some_and(|code| code != "R") {
                 return Err(ConnectorError::OtherFailure);
             }
@@ -469,6 +495,14 @@ fn parse_booked_transactions(
             };
             let amount_minor_units =
                 decimal_minor_units(signed_amount).map_err(|_| ConnectorError::OtherFailure)?;
+            if is_unstructured_999
+                && !matches!(
+                    &entry.information_to_account_owner,
+                    Some(mt940::InformationToAccountOwner::Plain(_))
+                )
+            {
+                return Err(ConnectorError::OtherFailure);
+            }
             let mut description_parts = Vec::new();
             match entry.information_to_account_owner {
                 Some(mt940::InformationToAccountOwner::Structured {
@@ -485,7 +519,13 @@ fn parse_booked_transactions(
                         applicant_name,
                     ]);
                 }
-                Some(mt940::InformationToAccountOwner::Plain(text)) => {
+                Some(mt940::InformationToAccountOwner::Plain(mut text)) => {
+                    if is_unstructured_999 {
+                        if !text.starts_with("X99") {
+                            return Err(ConnectorError::OtherFailure);
+                        }
+                        text.replace_range(..1, "9");
+                    }
                     description_parts.push(Some(text));
                 }
                 None => {}
@@ -511,6 +551,77 @@ fn parse_booked_transactions(
         return Err(ConnectorError::OtherFailure);
     }
     Ok(transactions)
+}
+
+// Each intermediate closing balance must be followed by the next page of the
+// same statement, beginning with an intermediate opening balance.
+fn validate_mt940_sequence(text: &str) -> Result<(), ConnectorError> {
+    let mut in_message = false;
+    let mut opened = false;
+    let mut continuation: Option<(u32, u32)> = None;
+    let mut page: Option<(u32, u32)> = None;
+    for line in text.lines() {
+        if line.starts_with(":20:") {
+            if in_message {
+                return Err(ConnectorError::OtherFailure);
+            }
+            in_message = true;
+            page = None;
+        } else if let Some(value) = line
+            .strip_prefix(":28C:")
+            .or_else(|| line.strip_prefix(":28:"))
+        {
+            if !in_message || opened || page.is_some() {
+                return Err(ConnectorError::OtherFailure);
+            }
+            let (statement, number) = value.split_once('/').unwrap_or((value, "1"));
+            if statement.is_empty()
+                || !statement.bytes().all(|b| b.is_ascii_digit())
+                || number.is_empty()
+                || !number.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(ConnectorError::OtherFailure);
+            }
+            let statement = statement
+                .parse::<u32>()
+                .map_err(|_| ConnectorError::OtherFailure)?;
+            let number = number
+                .parse::<u32>()
+                .map_err(|_| ConnectorError::OtherFailure)?;
+            if number == 0 {
+                return Err(ConnectorError::OtherFailure);
+            }
+            page = Some((statement, number));
+        } else if line.starts_with(":60F:") || line.starts_with(":60M:") {
+            if !in_message
+                || opened
+                || page.is_none()
+                || (continuation.is_some() != line.starts_with(":60M:"))
+            {
+                return Err(ConnectorError::OtherFailure);
+            }
+            if let Some((statement, previous)) = continuation.take() {
+                let (current, number) = page.as_ref().ok_or(ConnectorError::OtherFailure)?;
+                if current != &statement || previous.checked_add(1) != Some(*number) {
+                    return Err(ConnectorError::OtherFailure);
+                }
+            }
+            opened = true;
+        } else if line.starts_with(":62F:") || line.starts_with(":62M:") {
+            if !in_message || !opened {
+                return Err(ConnectorError::OtherFailure);
+            }
+            if line.starts_with(":62M:") {
+                continuation = page.take();
+            }
+            in_message = false;
+            opened = false;
+        }
+    }
+    if in_message || continuation.is_some() {
+        return Err(ConnectorError::OtherFailure);
+    }
+    Ok(())
 }
 
 fn mt940_entry_dates(text: &str) -> Result<Vec<Option<NaiveDate>>, ConnectorError> {
@@ -608,7 +719,7 @@ fn mt940_parser_input(text: &str) -> Result<String, ConnectorError> {
                 field
                     .as_bytes()
                     .get(..3)
-                    .is_some_and(|code| code.iter().all(u8::is_ascii_digit))
+                    .is_some_and(|code| code != b"999" && code.iter().all(u8::is_ascii_digit))
             });
         }
         if let Some(field) = line.strip_prefix(":61:") {
@@ -641,6 +752,10 @@ fn mt940_parser_input(text: &str) -> Result<String, ConnectorError> {
             } else {
                 parser_input.push_str(line);
             }
+        } else if let Some(field) = line.strip_prefix(":86:999") {
+            // Prevent the upstream parser from treating GVC 999 as structured.
+            parser_input.push_str(":86:X99");
+            parser_input.push_str(field);
         } else if structured_details {
             let mut continuation = line;
             if !line.starts_with(':') {
@@ -989,7 +1104,7 @@ mod fints_rs_adapter_tests {
             "DE11123456780000000001",
             "12345678/1",
             "12345678/0000000001",
-            "GENODE23X42/1",
+            "12345678/01",
         ] {
             let data = format!(":20:REF\r\n:25:{value}\r\n");
             assert_eq!(validate_mt940_account(data.as_bytes(), &account), Ok(()));
@@ -998,6 +1113,7 @@ mod fints_rs_adapter_tests {
             "12345678/2",
             "87654321/1",
             "GENODE23X42/2",
+            "GENODE23X42/1",
             "OTHERBIC/1",
             "1",
             "DE11123456780000000002",
@@ -1020,6 +1136,13 @@ mod fints_rs_adapter_tests {
             validate_mt940_account(b":20:REF\r\n", &account),
             Err(ConnectorError::OtherFailure)
         );
+        let berlin = Account::new("DE00100100100000000001", "PBNKDEFFXXX").unwrap();
+        let hamburg = Account::new("DE00200100200000000001", "PBNKDEFFXXX").unwrap();
+        for account in [&berlin, &hamburg] {
+            assert!(validate_mt940_account(b":20:REF\r\n:25:PBNKDEFFXXX/1\r\n", account).is_err());
+        }
+        assert!(validate_mt940_account(b":20:REF\r\n:25:10010010/1\r\n", &berlin).is_ok());
+        assert!(validate_mt940_account(b":20:REF\r\n:25:10010010/1\r\n", &hamburg).is_err());
     }
 
     fn test_account_id() -> AccountId {
@@ -1238,7 +1361,7 @@ mod fints_rs_adapter_tests {
             &test_account_id(),
             statement.replace(":60F:", ":60M:").as_bytes()
         )
-        .is_ok());
+        .is_err());
         assert_eq!(
             parse_booked_transactions(
                 &test_account_id(),
@@ -1284,22 +1407,30 @@ mod fints_rs_adapter_tests {
     }
 
     #[test]
-    fn zero_intermediate_closing_date_is_never_an_inference_bound() {
-        let statement = ":20:REF\r\n:25:12345678/1\r\n:28C:1\r\n\
-:60F:C240101EUR100,00\r\n:62M:C000000EUR100,00\r\n";
-        assert!(parse_booked_transactions(&test_account_id(), statement.as_bytes()).is_ok());
-        assert!(parse_booked_transactions(
-            &test_account_id(),
-            statement.replace(":62M:", ":62F:").as_bytes()
-        )
-        .is_err());
-        assert!(parse_booked_transactions(
-            &test_account_id(),
-            statement
-                .replace(":62M:", ":61:2401010101D1,00NMSCREF//BANK\r\n:62M:")
-                .as_bytes()
-        )
-        .is_err());
+    fn intermediate_pages_require_a_matching_final_continuation() {
+        let first = ":20:REF\r\n:25:12345678/1\r\n:28C:1/1\r\n\
+:60F:C240101EUR100,00\r\n:62M:C240101EUR100,00\r\n";
+        let last = ":20:REF\r\n:25:12345678/1\r\n:28C:1/2\r\n\
+:60M:C240101EUR100,00\r\n:62F:C240101EUR100,00\r\n";
+        assert!(parse_booked_transactions(&test_account_id(), first.as_bytes()).is_err());
+        assert!(
+            parse_booked_transactions(&test_account_id(), format!("{first}{last}").as_bytes())
+                .is_ok()
+        );
+        for invalid in [
+            last.replace(":60M:", ":60F:"),
+            last.replace(":28C:1/2", ":28C:2/2"),
+            last.replace(":28C:1/2", ":28C:1/3"),
+            last.replace(":60M:C240101EUR100,00", ":60M:C240101EUR99,00"),
+            last.replace(":62F:", ":62M:"),
+        ] {
+            assert!(parse_booked_transactions(
+                &test_account_id(),
+                format!("{first}{invalid}").as_bytes()
+            )
+            .is_err());
+        }
+        assert!(parse_booked_transactions(&test_account_id(), last.as_bytes()).is_err());
     }
 
     #[test]
@@ -1316,6 +1447,14 @@ mod fints_rs_adapter_tests {
         );
         let input = mt940_parser_input(&plain).unwrap();
         assert!(input.contains(":86:plain ?63 text\r\ncontinued\r\n"));
+        let unstructured = text.replace(
+            ":86:051?20first?60sec\r\nond?61third?62fourth?6\r\n3fifth",
+            ":86:999?63 first\r\nsecond ?63 text",
+        );
+        let input = mt940_parser_input(&unstructured).unwrap();
+        assert!(input.contains(":86:X99?63 first\r\nsecond ?63 text\r\n"));
+        let rows = parse_booked_transactions(&test_account_id(), unstructured.as_bytes()).unwrap();
+        assert_eq!(rows[0].description, "999?63 first\nsecond ?63 text");
     }
 
     #[test]

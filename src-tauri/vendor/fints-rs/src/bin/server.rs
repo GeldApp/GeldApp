@@ -656,7 +656,7 @@ async fn make_answer(
 
         let hirms = format!("HIRMS::2:{segno}+0010::Saldo ermittelt'", segno = segno);
         let hisal = format!(
-            "HISAL::7:{segno}+1::280:12345678+Girokonto+{currency}+C:{balance}:{currency}:{date}'",
+            "HISAL::7:{segno}+::1::280:12345678+Girokonto+{currency}+C:{balance}:{currency}:{date}'",
             segno = segno,
             balance = balance.0,
             currency = balance.1,

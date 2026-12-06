@@ -145,7 +145,7 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                 account_currency = "USD" if scenario == "currency_mismatch" else "EUR"
                 booked_currency = "" if scenario == "missing_booked_currency" else "EUR"
                 result.append(
-                    "HISAL::7:{segno}+{account_number}::280:12345678+Girokonto+{account_currency}+C:{booked}:{booked_currency}:20250115{pending}'".format(
+                    "HISAL::7:{segno}+::{account_number}::280:12345678+Girokonto+{account_currency}+C:{booked}:{booked_currency}:20250115{pending}'".format(
                         segno=segno, account_number=account_number, booked=booked, pending=pending,
                         account_currency=account_currency, booked_currency=booked_currency
                     ).encode("us-ascii")

@@ -574,6 +574,7 @@ impl<S: std::fmt::Debug> Dialog<S> {
         self.message_number += 1;
         let response_bytes = self.send_message(&msg_bytes).await?;
         let response = parse_response(&response_bytes, self.message_number - 1, &request_dialog_id)?;
+        validate_warning_status(&response, segments.len())?;
         self.accept_bank_message_number(&response)?;
         Ok(response)
     }
@@ -590,6 +591,7 @@ impl<S: std::fmt::Debug> Dialog<S> {
         self.message_number += 1;
         let response_bytes = self.send_message(&msg_bytes).await?;
         let response = parse_response(&response_bytes, self.message_number - 1, &request_dialog_id)?;
+        validate_warning_status(&response, segments.len())?;
         self.accept_bank_message_number(&response)?;
         Ok(response)
     }
@@ -724,6 +726,10 @@ impl Dialog<New> {
         if let Err(error) = response.check_errors() {
             let _ = self.send_end().await;
             return Err(error);
+        }
+        if response.needs_tan() {
+            let _ = self.send_end().await;
+            return Err(FinTSError::TanRequired);
         }
         self.require_dialog_id()?;
 
@@ -919,8 +925,21 @@ fn hisal_matches_account(seg: &RawSegment, account: &Account) -> bool {
     }
     let first = group.get_str(0);
     let second = group.get_str(1);
+    if seg.segment_version() < 7 {
+        return group.len() <= 4 && kto_matches_account(
+            &first, &second, &group.get_str(2), &group.get_str(3), account,
+        );
+    }
+    if seg.segment_version() != 7 || group.len() > 6 {
+        return false;
+    }
+    if first.is_empty() {
+        return (second.is_empty() || second == account.bic())
+            && kto_matches_account(&group.get_str(2), &group.get_str(3),
+                &group.get_str(4), &group.get_str(5), account);
+    }
     if first == account.iban() {
-        if second != account.bic() || group.len() > 6 {
+        if second != account.bic() {
             return false;
         }
         let number = group.get_str(2);
@@ -941,9 +960,7 @@ fn hisal_matches_account(seg: &RawSegment, account: &Account) -> bool {
             && (blz.is_empty() || blz.as_bytes() == &iban[4..12])
             && (number.is_empty() || kto_matches_account(&number, "", "280", &account.iban()[4..12], account))
     } else {
-        group.len() <= 4 && kto_matches_account(
-            &first, &second, &group.get_str(2), &group.get_str(3), account,
-        )
+        false
     }
 }
 
@@ -1437,8 +1454,13 @@ fn parse_response(
     if global_codes.iter().chain(&segment_codes).any(|code| matches!(code.kind, ResponseCodeKind::Unknown(_))) {
         return Err(FinTSError::Parse("Unrecognized FinTS response status class".into()));
     }
-    if !global_codes.iter().any(|code| code.kind.is_success() || code.kind.is_error()) {
-        return Err(FinTSError::Parse("FinTS response has no conclusive global status".into()));
+    if !global_codes.iter().any(|code| code.kind.is_success() || code.kind.is_error())
+        && !all_segments.iter().any(|seg| seg.segment_type() == "HIRMS"
+            && seg.segment_reference().is_some()
+            && ResponseCode::parse_from_segment(seg)
+                .is_ok_and(|codes| codes.iter().any(|code| code.kind.is_success())))
+    {
+        return Err(FinTSError::Parse("FinTS response has no conclusive status".into()));
     }
     if !wrapped && !global_codes.iter().any(|code| code.kind.is_error()) {
         return Err(FinTSError::Parse(
@@ -1450,6 +1472,24 @@ fn parse_response(
         global_codes,
         segment_codes,
     })
+}
+
+// A warning-only HIRMG is conclusive only when the requested operation itself
+// has a successful segment response. Business segments start at number 3.
+fn validate_warning_status(response: &Response, segment_count: usize) -> Result<()> {
+    if response.global_codes.iter().any(|code| code.kind.is_success() || code.kind.is_error()) {
+        return Ok(());
+    }
+    let expected = u16::try_from(segment_count).ok().and_then(|n| n.checked_add(2));
+    if response.segments.iter().any(|seg| seg.segment_type() == "HIRMS"
+        && seg.segment_reference() == expected
+        && ResponseCode::parse_from_segment(seg)
+            .is_ok_and(|codes| codes.iter().any(|code| code.kind.is_success())))
+    {
+        Ok(())
+    } else {
+        Err(FinTSError::Parse("FinTS warning response lacks success for requested operation".into()))
+    }
 }
 
 #[cfg(test)]
@@ -1837,6 +1877,24 @@ mod envelope_tests {
     }
 
     #[test]
+    fn warning_only_global_status_requires_matching_operation_success() {
+        let valid = b"HIRMG:4:2+3060::Warning'HIRMS:5:2:5+0020::Executed'HISYN:6:4:5+system'";
+        let response = parse(&response_with_payload(valid)).unwrap();
+        assert!(validate_warning_status(&response, 3).is_ok());
+        assert!(validate_warning_status(&response, 1).is_err());
+        for payload in [
+            &b"HIRMG:4:2+3060::Warning'HIRMS:5:2+0020::Unscoped'"[..],
+            &b"HIRMG:4:2+3060::Warning'HIRMS:5:2:5+3010::Warning'"[..],
+        ] {
+            assert!(parse(&response_with_payload(payload)).is_err());
+        }
+        let fatal = parse(&response_with_payload(b"HIRMG:4:2+3060::Warning+9910::PIN'HIRMS:5:2:5+0020::OK'")).unwrap();
+        assert!(matches!(fatal.check_errors(), Err(FinTSError::PinWrong)));
+        let tan = parse(&response_with_payload(b"HIRMG:4:2+3060::Warning'HIRMS:5:2:5+0020::OK+0030::TAN'")).unwrap();
+        assert!(tan.needs_tan());
+    }
+
+    #[test]
     fn rejects_unprotected_segments_in_wrapped_envelopes() {
         for extra in ["HISAL:4:7+data'", "HIRMG:4:2+0020::OK'", "HIRMS:4:2+0010::OK'"] {
             let wire = String::from_utf8(response_with_payload(b"HIRMG:4:2+0020::OK'")).unwrap();
@@ -1885,23 +1943,29 @@ mod envelope_tests {
     #[test]
     fn hisal_account_binding_accepts_only_matching_kto_or_kti() {
         let account = Account::new("DE11123456780000000001", "GENODE23X42").unwrap();
-        for (group, matches) in [
-            ("1::280:12345678", true),
-            ("0000000001::280:12345678", true),
-            ("2::280:12345678", false),
-            ("1::280:87654321", false),
-            ("1:1:280:12345678", false),
-            ("1::999:12345678", false),
-            ("1", false),
-            ("DE11123456780000000001:GENODE23X42", true),
-            ("DE11123456780000000001:GENODE23X42:1::280:12345678", true),
-            ("DE11123456780000000001:GENODE23X42:2::280:12345678", false),
-            ("DE11123456780000000001:OTHERBIC", false),
-            ("DE11123456780000000002:GENODE23X42", false),
+        for (version, group, matches) in [
+            (5, "1::280:12345678", true),
+            (6, "0000000001::280:12345678", true),
+            (5, "2::280:12345678", false),
+            (5, "1::280:87654321", false),
+            (5, "1:1:280:12345678", false),
+            (5, "1::999:12345678", false),
+            (7, "1::280:12345678", false),
+            (7, "::1::280:12345678", true),
+            (7, ":GENODE23X42:1::280:12345678", true),
+            (7, ":OTHERBIC:1::280:12345678", false),
+            (7, "::2::280:12345678", false),
+            (7, "::1:1:280:12345678", false),
+            (7, "::1::280:87654321", false),
+            (7, "DE11123456780000000001:GENODE23X42", true),
+            (7, "DE11123456780000000001:GENODE23X42:1::280:12345678", true),
+            (7, "DE11123456780000000001:GENODE23X42:2::280:12345678", false),
+            (7, "DE11123456780000000001:OTHERBIC", false),
+            (7, "DE11123456780000000002:GENODE23X42", false),
         ] {
-            let wire = format!("HISAL:1:7+{group}+name+EUR+C:1:EUR:20260315'");
+            let wire = format!("HISAL:1:{version}+{group}+name+EUR+C:1:EUR:20260315'");
             let seg = parser::parse_message(wire.as_bytes()).unwrap().remove(0);
-            assert_eq!(hisal_matches_account(&seg, &account), matches, "{group}");
+            assert_eq!(hisal_matches_account(&seg, &account), matches, "{version}: {group}");
         }
     }
 
@@ -1909,7 +1973,7 @@ mod envelope_tests {
     fn hisal_requires_reference_to_the_balance_request() {
         let account = Account::new("DE11123456780000000001", "GENODE23X42").unwrap();
         for (reference, allowed) in [(":3", true), (":4", false), ("", false)] {
-            let wire = format!("HISAL:5:7{reference}+1::280:12345678+name+EUR+C:1:EUR:20260315'");
+            let wire = format!("HISAL:5:7{reference}+::1::280:12345678+name+EUR+C:1:EUR:20260315'");
             let response = Response { segments: parser::parse_message(wire.as_bytes()).unwrap(),
                 global_codes: Vec::new(), segment_codes: Vec::new() };
             assert_eq!(matching_hisal(&response, &account).is_ok(), allowed);
