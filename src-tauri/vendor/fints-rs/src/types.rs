@@ -140,7 +140,7 @@ impl DialogId {
         Self("0".into())
     }
     pub fn is_assigned(&self) -> bool {
-        !self.0.is_empty() && self.0 != "0"
+        !self.0.is_empty() && self.0 != "0" && self.0 != "unbekannt"
     }
 }
 

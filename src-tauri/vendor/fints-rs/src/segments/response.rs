@@ -673,14 +673,17 @@ pub(crate) fn extract_allowed_security_functions(codes: &[ResponseCode]) -> Vec<
 pub(crate) fn parse_hipins(seg: &RawSegment) -> crate::error::Result<std::collections::HashMap<SegmentType, bool>> {
     let mut map = std::collections::HashMap::new();
     let fields = &seg.deg(4).0;
-    if fields.len() < 5 || (fields.len() - 5) % 2 != 0 {
+    if fields.len() <= 5 {
+        return Ok(map);
+    }
+    if (fields.len() - 5) % 2 != 0 {
         return Err(crate::error::FinTSError::Parse("Malformed HIPINS parameters".into()));
     }
     for pair in fields[5..].chunks_exact(2) {
         let (Some(key), Some(val)) = (pair[0].as_str(), pair[1].as_str()) else {
             return Err(crate::error::FinTSError::Parse("Malformed HIPINS operation".into()));
         };
-        if !key.starts_with("HK") || !(5..=6).contains(&key.len()) || !matches!(val, "J" | "N") {
+        if !(5..=6).contains(&key.len()) || !key.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) || !matches!(val, "J" | "N") {
             return Err(crate::error::FinTSError::Parse("Malformed HIPINS operation".into()));
         }
         let required = val == "J";
@@ -1006,6 +1009,23 @@ mod tests {
         let booked = parse_segment("HIKAZ:7:7+@3@abc'");
         assert_eq!(extract_mt940_data(&[booked]).unwrap().booked, b"abc");
         assert!(extract_mt940_data(&[]).is_err());
+    }
+
+    #[test]
+    fn hipins_accepts_optional_fields_and_bank_specific_operations() {
+        for group in ["", "5", "5:20", "5:20:6:User:Customer"] {
+            let seg = parse_segment(&format!("HIPINS:1:1+1+1+1+{group}'"));
+            assert!(parse_hipins(&seg).unwrap().is_empty());
+        }
+        let seg = parse_segment("HIPINS:1:1+1+1+1+5:20:6:User::XYABC:N:HKSAL:N'");
+        let rules = parse_hipins(&seg).unwrap();
+        assert_eq!(rules.get(&SegmentType::new("XYABC")), Some(&false));
+        assert_eq!(rules.get(&SegmentType::new("HKSAL")), Some(&false));
+        for group in ["5:20:6:User::HKSAL", "5:20:6:User::HKSAL:X",
+            "5:20:6:User::HKSAL:N:HKSAL:J"] {
+            let seg = parse_segment(&format!("HIPINS:1:1+1+1+1+{group}'"));
+            assert!(parse_hipins(&seg).is_err());
+        }
     }
 
     #[test]

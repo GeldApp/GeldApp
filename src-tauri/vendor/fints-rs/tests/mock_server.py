@@ -198,12 +198,12 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                         b"?21/Test Ueberweisung 3?22n WS EREF: 1100011011 IBAN:",
                         b"?23 DE1100000100000001234 BIC?24: GENODE11 ?1011010100",
                         b"?31?32Bank",
-                        b":62F:C150101EUR1423,60",
+                        b":62F:C150301EUR1423,60",
                         b"-",
                     ],
                 ]
                 if scenario == "non_eur_closing":
-                    transactions[1][-2] = b":62F:C150101USD1423,60"
+                    transactions[1][-2] = b":62F:C150301USD1423,60"
 
 
                 if startat + 1 < len(transactions):

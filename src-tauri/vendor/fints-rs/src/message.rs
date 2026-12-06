@@ -94,7 +94,7 @@ fn build_message_raw(
     inner_bytes.extend(serializer::serialize_segment(&hnsha_seg)?);
 
     // Build outer envelope
-    let hnvsk_seg = hnvsk(ctx.blz, ctx.user_id, ctx.system_id);
+    let hnvsk_seg = hnvsk(ctx.blz, ctx.user_id, ctx.system_id, ctx.security_function);
     let hnvsd_seg = hnvsd(&inner_bytes);
     let trailer_number = inner_segment_number;
     let hnhbs_seg = hnhbs(trailer_number, ctx.message_number);
@@ -269,6 +269,18 @@ mod tests {
         assert_eq!(segments[1].segment_type(), "HNVSK");
         assert_eq!(segments[2].segment_type(), "HNVSD");
         assert_eq!(segments.last().unwrap().segment_type(), "HNHBS");
+    }
+
+    #[test]
+    fn security_profiles_follow_selected_function_in_both_headers() {
+        for (function, version) in [("999", "1"), ("942", "2")] {
+            let wire = build_message("0", 1, "12345678", "user", "0", "1234", None,
+                function, vec![]).unwrap();
+            let outer = crate::parser::parse_message(&wire).unwrap();
+            assert_eq!(outer[1].deg(1).get_str(1), version);
+            let inner = crate::parser::parse_inner_segments(outer[2].deg(1).get(0).as_bytes().unwrap()).unwrap();
+            assert_eq!(inner[0].deg(1).get_str(1), version);
+        }
     }
 
     #[test]

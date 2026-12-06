@@ -511,6 +511,7 @@ pub struct Dialog<S: std::fmt::Debug> {
     product_id: ProductId,
     dialog_id: DialogId,
     message_number: u16,
+    bank_message_number: u16,
     deadline: Option<tokio::time::Instant>,
     pub params: BankParams,
     _state: PhantomData<S>,
@@ -572,7 +573,9 @@ impl<S: std::fmt::Debug> Dialog<S> {
         let request_dialog_id = self.dialog_id.clone();
         self.message_number += 1;
         let response_bytes = self.send_message(&msg_bytes).await?;
-        parse_response(&response_bytes, self.message_number - 1, &request_dialog_id)
+        let response = parse_response(&response_bytes, self.message_number - 1, &request_dialog_id)?;
+        self.accept_bank_message_number(&response)?;
+        Ok(response)
     }
 
     /// Send typed segments with an explicit TAN value in HNSHA.
@@ -586,7 +589,26 @@ impl<S: std::fmt::Debug> Dialog<S> {
         let request_dialog_id = self.dialog_id.clone();
         self.message_number += 1;
         let response_bytes = self.send_message(&msg_bytes).await?;
-        parse_response(&response_bytes, self.message_number - 1, &request_dialog_id)
+        let response = parse_response(&response_bytes, self.message_number - 1, &request_dialog_id)?;
+        self.accept_bank_message_number(&response)?;
+        Ok(response)
+    }
+
+    fn accept_bank_message_number(&mut self, response: &Response) -> Result<()> {
+        let header = response.find_segment("HNHBK").expect("validated response header");
+        let number = header.deg(4).get_str(0);
+        let abort_unknown_number = number == "9999"
+            && response.segments.len() == 3
+            && response.segments[1].segment_type() == "HIRMG"
+            && response.global_codes.iter().any(ResponseCode::is_error);
+        if !abort_unknown_number && number != self.bank_message_number.to_string() {
+            return Err(FinTSError::Parse("Unexpected bank message number".into()));
+        }
+        if !abort_unknown_number {
+            self.bank_message_number = self.bank_message_number.checked_add(1)
+                .ok_or_else(|| FinTSError::Parse("Bank message counter overflow".into()))?;
+        }
+        Ok(())
     }
 
     async fn send_message(&self, msg_bytes: &[u8]) -> Result<Vec<u8>> {
@@ -624,7 +646,7 @@ impl<S: std::fmt::Debug> Dialog<S> {
     fn extract_dialog_id(&mut self, response: &Response) {
         if let Some(hnhbk) = response.find_segment("HNHBK") {
             let new_id = hnhbk.deg(3).get_str(0);
-            if !new_id.is_empty() && new_id != "0" {
+            if DialogId::new(&new_id).is_assigned() {
                 self.dialog_id = DialogId::new(new_id);
             }
         }
@@ -642,7 +664,7 @@ impl<S: std::fmt::Debug> Dialog<S> {
             connection: self.connection, blz: self.blz, user_id: self.user_id,
             pin: self.pin, system_id: self.system_id, product_id: self.product_id,
             dialog_id: self.dialog_id, message_number: self.message_number,
-            deadline: self.deadline,
+            deadline: self.deadline, bank_message_number: self.bank_message_number,
             params: self.params, _state: PhantomData,
         }
     }
@@ -657,7 +679,7 @@ impl Dialog<New> {
             blz: blz.clone(), user_id: user_id.clone(),
             pin: pin.clone(), system_id: SystemId::unassigned(),
             product_id: product_id.clone(),
-            dialog_id: DialogId::unassigned(), message_number: 1,
+            dialog_id: DialogId::unassigned(), message_number: 1, bank_message_number: 1,
             deadline: None,
             params: BankParams::new(), _state: PhantomData,
         })
@@ -925,6 +947,15 @@ fn hisal_matches_account(seg: &RawSegment, account: &Account) -> bool {
     }
 }
 
+fn matching_hisal<'a>(response: &'a Response, account: &Account) -> Result<Option<&'a RawSegment>> {
+    let mut balances = response.segments.iter().filter(|seg| seg.segment_type() == "HISAL");
+    let Some(hisal) = balances.next() else { return Ok(None); };
+    if balances.next().is_some() || hisal.segment_reference() != Some(3) || !hisal_matches_account(hisal, account) {
+        return Err(FinTSError::Parse("HISAL account or operation does not match request".into()));
+    }
+    Ok(Some(hisal))
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // Typed business operation results
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1001,14 +1032,47 @@ fn validated_touchdown(response: &Response) -> Result<Option<TouchdownPoint>> {
 }
 
 fn transaction_data(response: &Response, touchdown: Option<&TouchdownPoint>) -> Result<Mt940ExtractedData> {
-    let no_entries = touchdown.is_none() && !response.segments.iter().any(|s| s.segment_type() == "HIKAZ")
-        && response.segments.iter().filter(|s| s.segment_type() == "HIRMS" && s.segment_reference() == Some(3))
-            .any(|s| ResponseCode::parse_from_segment(s).is_ok_and(|codes| codes.iter().any(|c| c.code() == "3010")));
-    if no_entries {
-        Ok(Mt940ExtractedData { booked: Vec::new(), pending: Vec::new() })
-    } else {
-        extract_mt940_data(&response.segments)
+    let no_entries = response.segments.iter()
+        .filter(|s| s.segment_type() == "HIRMS" && s.segment_reference() == Some(3))
+        .any(|s| ResponseCode::parse_from_segment(s).is_ok_and(|codes| codes.iter().any(|c| c.code() == "3010")));
+    let has_hikaz = response.segments.iter().any(|s| s.segment_type() == "HIKAZ");
+    if response.segments.iter().any(|s| s.segment_type() == "HIKAZ" && s.segment_reference() != Some(3)) {
+        return Err(FinTSError::Parse("HIKAZ does not reference the requested operation".into()));
     }
+    let data = if has_hikaz {
+        extract_mt940_data(&response.segments)?
+    } else {
+        Mt940ExtractedData { booked: Vec::new(), pending: Vec::new() }
+    };
+    if data.booked.is_empty() && (!no_entries || touchdown.is_some()) {
+        return Err(FinTSError::Parse("Empty HIKAZ without final no-entry status".into()));
+    }
+    Ok(data)
+}
+
+fn transaction_touchdown(response: &Response) -> Result<Option<TouchdownPoint>> {
+    let mut result = None;
+    for seg in response.segments.iter().filter(|s| s.segment_type() == "HIRMS") {
+        for code in ResponseCode::parse_from_segment(seg)? {
+            if code.is_touchdown() {
+                if seg.segment_reference() != Some(3) || result.is_some() {
+                    return Err(FinTSError::Parse("Ambiguous continuation status".into()));
+                }
+                if let ResponseCodeKind::Touchdown(point) = code.kind {
+                    if point.as_str().is_empty() {
+                        return Err(FinTSError::Parse("Missing continuation point".into()));
+                    }
+                    result = Some(point);
+                } else {
+                    return Err(FinTSError::Parse("Missing continuation point".into()));
+                }
+            }
+        }
+    }
+    if response.global_codes.iter().any(ResponseCode::is_touchdown) {
+        return Err(FinTSError::Parse("Unscoped continuation status".into()));
+    }
+    Ok(result)
 }
 
 // ── Dialog<Open> ─────────────────────────────────────────────────────────────
@@ -1050,11 +1114,7 @@ impl Dialog<Open> {
         response.check_errors()?;
 
         // A balance must be unambiguously tied to the account that was requested.
-        let mut balances = response.segments.iter().filter(|seg| seg.segment_type() == "HISAL");
-        if let Some(hisal) = balances.next() {
-            if balances.next().is_some() || !hisal_matches_account(hisal, account) {
-                return Err(FinTSError::Parse("HISAL account does not match request".into()));
-            }
+        if let Some(hisal) = matching_hisal(&response, account)? {
             return parse_hisal(hisal)
                 .map(BalanceResult::Success)
                 .ok_or_else(|| FinTSError::Parse("Malformed HISAL balance data".into()));
@@ -1112,7 +1172,7 @@ impl Dialog<Open> {
         // Check errors
         response.check_errors()?;
 
-        let td = validated_touchdown(&response)?;
+        let td = transaction_touchdown(&response)?;
         let mt940 = transaction_data(&response, td.as_ref())?;
 
         Ok(TransactionResult::Success(TransactionPage {
@@ -1304,8 +1364,7 @@ fn parse_response(
             [parser::DataElement::Text(dialog), parser::DataElement::Text(number)]
                 if dialog == response_dialog_id && number == &resp_num)
             || (response_dialog_id != "unbekannt" && request_dialog_id.is_assigned()
-                && response_dialog_id != request_dialog_id.as_str())
-            || (resp_num != "9999" && resp_num != expected) {
+                && response_dialog_id != request_dialog_id.as_str()) {
             return Err(FinTSError::Parse("Invalid FinTS abort reference".into()));
         }
     } else {
@@ -1436,6 +1495,33 @@ mod tan_requirement_tests {
             };
             assert_eq!(transaction_data(&response, None).is_ok(), allowed);
             assert!(transaction_data(&response, Some(&TouchdownPoint::new("next"))).is_err());
+        }
+    }
+
+    #[test]
+    fn transaction_data_and_continuation_are_operation_scoped() {
+        for (wire, allowed) in [
+            ("HIKAZ:5:7:3+@3@abc'", true),
+            ("HIKAZ:5:7:4+@3@abc'", false),
+            ("HIKAZ:5:7+@3@abc'", false),
+            ("HIKAZ:5:7:3+'", false),
+            ("HIKAZ:5:7:3+@0@'", false),
+            ("HIRMS:4:2:3+3010::No entries'HIKAZ:5:7:3+'", true),
+            ("HIRMS:4:2:4+3010::No entries'HIKAZ:5:7:3+'", false),
+        ] {
+            let response = Response { segments: parser::parse_message(wire.as_bytes()).unwrap(),
+                global_codes: Vec::new(), segment_codes: Vec::new() };
+            assert_eq!(transaction_data(&response, None).is_ok(), allowed, "{wire}");
+        }
+        for (wire, allowed) in [
+            ("HIRMS:4:2:3+3040::More:next'", true),
+            ("HIRMS:4:2:4+3040::More:next'", false),
+            ("HIRMS:4:2:3+3040::More'", false),
+            ("HIRMS:4:2:3+3040::More:next'HIRMS:5:2:3+3040::More:other'", false),
+        ] {
+            let response = Response { segments: parser::parse_message(wire.as_bytes()).unwrap(),
+                global_codes: Vec::new(), segment_codes: Vec::new() };
+            assert_eq!(transaction_touchdown(&response).is_ok(), allowed, "{wire}");
         }
     }
 }
@@ -1603,6 +1689,38 @@ mod envelope_tests {
         let same_counter = String::from_utf8(response_with_payload(b"HIRMG:4:2+0020::OK'")).unwrap();
         assert!(parse(same_counter.replace("+0:1'HNVSK", "'HNVSK").as_bytes()).is_err());
         assert!(parse(same_counter.replace("+0:1'HNVSK", "+0:'HNVSK").as_bytes()).is_err());
+    }
+
+    #[test]
+    fn bank_counter_starts_at_one_and_advances_independently() {
+        let mut dialog = Dialog::<New>::new("http://localhost/", &Blz::new("12345678"),
+            &UserId::new("user"), &Pin::new("1234"), &ProductId::new("product")).unwrap();
+        let make = |bank, request| {
+            let wire = String::from_utf8(response_with_payload(b"HIRMG:4:2+0020::OK'")).unwrap()
+                .replace("+300+0+1+0:1'HNVSK", &format!("+300+DIALOG+{bank}+DIALOG:{request}'HNVSK"))
+                .replace("HNHBS:3:1+1'", &format!("HNHBS:3:1+{bank}'"));
+            parse_response(wire.as_bytes(), request, &DialogId::new("DIALOG")).unwrap()
+        };
+        assert!(dialog.accept_bank_message_number(&make(2, 1)).is_err());
+        assert!(dialog.accept_bank_message_number(&make(1, 1)).is_ok());
+        assert!(dialog.accept_bank_message_number(&make(1, 7)).is_err());
+        assert!(dialog.accept_bank_message_number(&make(3, 7)).is_err());
+        assert!(dialog.accept_bank_message_number(&make(2, 7)).is_ok());
+        let abort = b"HNHBK:1:3+0+300+unbekannt+9999+unbekannt:9999'HIRMG:2:2+9010::Error'HNHBS:3:1+9999'";
+        let response = parse_response(abort, 8, &DialogId::new("DIALOG")).unwrap();
+        assert!(dialog.accept_bank_message_number(&response).is_ok());
+    }
+
+    #[test]
+    fn unknown_dialog_sentinel_is_not_assigned() {
+        let mut dialog = Dialog::<New>::new("http://localhost/", &Blz::new("12345678"),
+            &UserId::new("user"), &Pin::new("1234"), &ProductId::new("product")).unwrap();
+        let abort = b"HNHBK:1:3+0+300+unbekannt+9999+unbekannt:9999'HIRMG:2:2+9010::Error'HNHBS:3:1+9999'";
+        let response = parse(abort).unwrap();
+        dialog.extract_dialog_id(&response);
+        assert!(!dialog.dialog_id.is_assigned());
+        assert!(!DialogId::new("unbekannt").is_assigned());
+        assert!(dialog.require_dialog_id().is_err());
     }
 
     #[test]
@@ -1784,6 +1902,17 @@ mod envelope_tests {
             let wire = format!("HISAL:1:7+{group}+name+EUR+C:1:EUR:20260315'");
             let seg = parser::parse_message(wire.as_bytes()).unwrap().remove(0);
             assert_eq!(hisal_matches_account(&seg, &account), matches, "{group}");
+        }
+    }
+
+    #[test]
+    fn hisal_requires_reference_to_the_balance_request() {
+        let account = Account::new("DE11123456780000000001", "GENODE23X42").unwrap();
+        for (reference, allowed) in [(":3", true), (":4", false), ("", false)] {
+            let wire = format!("HISAL:5:7{reference}+1::280:12345678+name+EUR+C:1:EUR:20260315'");
+            let response = Response { segments: parser::parse_message(wire.as_bytes()).unwrap(),
+                global_codes: Vec::new(), segment_codes: Vec::new() };
+            assert_eq!(matching_hisal(&response, &account).is_ok(), allowed);
         }
     }
 }

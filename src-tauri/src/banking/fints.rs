@@ -347,8 +347,7 @@ fn append_booked_page(aggregate: &mut Vec<u8>, page: &[u8]) -> Result<(), Connec
     aggregate.extend_from_slice(page);
     Ok(())
 }
-// Tag 25 may contain the IBAN, or the German bank code and account number.
-// The latter is verifiable only for a German IBAN with an unambiguous BBAN.
+// Tag 25 may identify a German account by IBAN, bank code or BIC plus account number.
 fn validate_mt940_account(data: &[u8], account: &Account) -> Result<(), ConnectorError> {
     if data.is_empty() {
         return Ok(());
@@ -378,7 +377,7 @@ fn validate_mt940_account(data: &[u8], account: &Account) -> Result<(), Connecto
                 && iban.starts_with("DE")
                 && iban.as_bytes()[2..].iter().all(u8::is_ascii_digit)
                 && value.split_once('/').is_some_and(|(bank, number)| {
-                    bank == &iban[4..12]
+                    (bank == &iban[4..12] || bank == account.bic())
                         && !number.is_empty()
                         && number.len() <= 10
                         && number.bytes().all(|byte| byte.is_ascii_digit())
@@ -516,33 +515,83 @@ fn parse_booked_transactions(
 
 fn mt940_entry_dates(text: &str) -> Result<Vec<Option<NaiveDate>>, ConnectorError> {
     let mut entry_dates = Vec::new();
+    let mut pending = Vec::new();
+    let mut opening = None;
+    let mut statement_count = 0;
     for line in text.lines() {
-        let Some(field) = line.strip_prefix(":61:") else {
-            continue;
-        };
-        let bytes = field.as_bytes();
-        if bytes.len() < 6 {
-            return Err(ConnectorError::OtherFailure);
-        }
-        let value_date = parse_mt940_short_date(&bytes[..6])?;
-        let rest = &bytes[6..];
-        let entry_date = if rest.len() >= 4 && rest[..4].iter().all(|byte| byte.is_ascii_digit()) {
-            let month = u32::from(rest[0] - b'0') * 10 + u32::from(rest[1] - b'0');
-            let day = u32::from(rest[2] - b'0') * 10 + u32::from(rest[3] - b'0');
-            Some(nearest_entry_date(value_date, month, day)?)
-        } else {
-            return Err(ConnectorError::OtherFailure);
-        };
-        if let Some((_, reference)) = field.split_once("//") {
-            let provider_reference = reference
+        if line.starts_with(":20:") {
+            statement_count += 1;
+        } else if let Some(field) = line
+            .strip_prefix(":60F:")
+            .or_else(|| line.strip_prefix(":60M:"))
+        {
+            let date = field
                 .as_bytes()
-                .get(..16)
-                .unwrap_or(reference.as_bytes());
-            if provider_reference.trim_ascii() != provider_reference {
+                .get(1..7)
+                .ok_or(ConnectorError::OtherFailure)?;
+            opening = if date == b"000000" && statement_count == 1 {
+                None
+            } else {
+                Some(parse_mt940_short_date(date)?)
+            };
+        } else if let Some(field) = line
+            .strip_prefix(":62F:")
+            .or_else(|| line.strip_prefix(":62M:"))
+        {
+            let date = field
+                .as_bytes()
+                .get(1..7)
+                .ok_or(ConnectorError::OtherFailure)?;
+            let closing = if date == b"000000" && statement_count == 1 && line.starts_with(":62M:")
+            {
+                None
+            } else {
+                Some(parse_mt940_short_date(date)?)
+            };
+            if !pending.is_empty() {
+                let (start, end) = opening.zip(closing).ok_or(ConnectorError::OtherFailure)?;
+                if end < start {
+                    return Err(ConnectorError::OtherFailure);
+                }
+                for (month, day) in pending.drain(..) {
+                    let mut candidate = None;
+                    for year in start.year()..=end.year() {
+                        if let Some(date) = NaiveDate::from_ymd_opt(year, month, day) {
+                            if date >= start && date <= end && candidate.replace(date).is_some() {
+                                return Err(ConnectorError::OtherFailure);
+                            }
+                        }
+                    }
+                    entry_dates.push(Some(candidate.ok_or(ConnectorError::OtherFailure)?));
+                }
+            }
+            opening = None;
+        } else if let Some(field) = line.strip_prefix(":61:") {
+            let bytes = field.as_bytes();
+            if bytes.len() < 10 {
                 return Err(ConnectorError::OtherFailure);
             }
+            parse_mt940_short_date(&bytes[..6])?;
+            let rest = &bytes[6..10];
+            if !rest.iter().all(u8::is_ascii_digit) {
+                return Err(ConnectorError::OtherFailure);
+            }
+            let month = u32::from(rest[0] - b'0') * 10 + u32::from(rest[1] - b'0');
+            let day = u32::from(rest[2] - b'0') * 10 + u32::from(rest[3] - b'0');
+            if let Some((_, reference)) = field.split_once("//") {
+                let provider_reference = reference
+                    .as_bytes()
+                    .get(..16)
+                    .unwrap_or(reference.as_bytes());
+                if provider_reference.trim_ascii() != provider_reference {
+                    return Err(ConnectorError::OtherFailure);
+                }
+            }
+            pending.push((month, day));
         }
-        entry_dates.push(entry_date);
+    }
+    if !pending.is_empty() {
+        return Err(ConnectorError::OtherFailure);
     }
     Ok(entry_dates)
 }
@@ -582,6 +631,7 @@ fn mt940_parser_input(text: &str) -> Result<String, ConnectorError> {
             .strip_prefix(":60F:")
             .map(|field| (":60F:", field))
             .or_else(|| line.strip_prefix(":60M:").map(|field| (":60M:", field)))
+            .or_else(|| line.strip_prefix(":62M:").map(|field| (":62M:", field)))
         {
             if field.as_bytes().get(1..7) == Some(b"000000") && statement_count == 1 {
                 parser_input.push_str(tag);
@@ -592,8 +642,19 @@ fn mt940_parser_input(text: &str) -> Result<String, ConnectorError> {
                 parser_input.push_str(line);
             }
         } else if structured_details {
-            // The upstream parser handles ?60–?62 identically but rejects ?63.
-            parser_input.push_str(&line.replace("?63", "?62"));
+            let mut continuation = line;
+            if !line.starts_with(':') {
+                parser_input.truncate(parser_input.len() - 2);
+                if parser_input.ends_with("?6") && line.starts_with('3') {
+                    parser_input.pop();
+                    parser_input.push_str("62");
+                    continuation = &line[1..];
+                } else if parser_input.ends_with('?') && line.starts_with("63") {
+                    parser_input.push_str("62");
+                    continuation = &line[2..];
+                }
+            }
+            parser_input.push_str(&continuation.replace("?63", "?62"));
         } else {
             parser_input.push_str(line);
         }
@@ -623,39 +684,6 @@ fn parse_mt940_short_date(bytes: &[u8]) -> Result<NaiveDate, ConnectorError> {
     }
     let text = std::str::from_utf8(bytes).map_err(|_| ConnectorError::OtherFailure)?;
     NaiveDate::parse_from_str(text, "%y%m%d").map_err(|_| ConnectorError::OtherFailure)
-}
-
-fn nearest_entry_date(
-    value_date: NaiveDate,
-    month: u32,
-    day: u32,
-) -> Result<NaiveDate, ConnectorError> {
-    let mut nearest = None;
-    let mut ambiguous = false;
-    for year in [
-        value_date.year() - 1,
-        value_date.year(),
-        value_date.year() + 1,
-    ] {
-        let Some(candidate) = NaiveDate::from_ymd_opt(year, month, day) else {
-            continue;
-        };
-        let distance = (candidate - value_date).num_days().abs();
-        match nearest {
-            Some((best_distance, _)) if distance > best_distance => {}
-            Some((best_distance, _)) if distance == best_distance => ambiguous = true,
-            _ => {
-                nearest = Some((distance, candidate));
-                ambiguous = false;
-            }
-        }
-    }
-    if ambiguous {
-        return Err(ConnectorError::OtherFailure);
-    }
-    nearest
-        .map(|(_, date)| date)
-        .ok_or(ConnectorError::OtherFailure)
 }
 
 fn operation_supports_segment_version(params: &BankParams, segment: &str) -> bool {
@@ -961,6 +989,7 @@ mod fints_rs_adapter_tests {
             "DE11123456780000000001",
             "12345678/1",
             "12345678/0000000001",
+            "GENODE23X42/1",
         ] {
             let data = format!(":20:REF\r\n:25:{value}\r\n");
             assert_eq!(validate_mt940_account(data.as_bytes(), &account), Ok(()));
@@ -968,6 +997,8 @@ mod fints_rs_adapter_tests {
         for value in [
             "12345678/2",
             "87654321/1",
+            "GENODE23X42/2",
+            "OTHERBIC/1",
             "1",
             "DE11123456780000000002",
             "",
@@ -1162,7 +1193,7 @@ mod fints_rs_adapter_tests {
         let mt940 = b":20:3996-11-11111111\r\n\
 :25:DABADKKK/111111-11111111\r\n\
 :28C:00001/001\r\n\
-:60F:C241230EUR100,00\r\n\
+:60F:C240101EUR100,00\r\n\
 :61:2412310229D1,00NMSCREF//LEAP\r\n\
 :62F:C241231EUR99,00\r\n";
         let result = parse_booked_transactions(&test_account_id(), mt940).unwrap();
@@ -1175,7 +1206,7 @@ mod fints_rs_adapter_tests {
     #[test]
     fn validates_newlines_funds_codes_and_opening_date_sentinel() {
         let statement = ":20:REF\r\n:25:12345678/12345678\r\n:28C:1\r\n\
-:60F:C000000EUR100,00\r\n:61:2412310229DR1,00NMSCREF//BANK\r\n\
+:60F:C240101EUR100,00\r\n:61:2412310229DR1,00NMSCREF//BANK\r\n\
 :62F:C241231EUR99,00\r\n";
         let rows = parse_booked_transactions(&test_account_id(), statement.as_bytes()).unwrap();
         assert_eq!(
@@ -1186,7 +1217,7 @@ mod fints_rs_adapter_tests {
             statement.replace("\r\n:61:", "\r:61:"),
             statement.replace("0229DR1", "0229DD1"),
             statement.replace("0229DR1", "0229Dr1"),
-            statement.replace(":60F:C000000", ":60F:C000001"),
+            statement.replace(":60F:C240101", ":60F:C000001"),
             statement.replace(":61:241231", ":61:000000"),
             statement.replace(":62F:C241231", ":62F:C000000"),
         ] {
@@ -1228,6 +1259,63 @@ mod fints_rs_adapter_tests {
         assert!(rows[0].description.contains("secondthirdfourthfifth"));
         let invalid = String::from_utf8_lossy(statement).replace("D1,00", "D1,001");
         assert!(parse_booked_transactions(&test_account_id(), invalid.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn booking_year_is_unique_within_statement_period() {
+        let statement = ":20:REF\r\n:25:12345678/1\r\n:28C:1\r\n\
+:60F:C240101EUR100,00\r\n:61:2501010102D1,00NMSCREF//BANK\r\n\
+:62F:C241231EUR99,00\r\n";
+        let rows = parse_booked_transactions(&test_account_id(), statement.as_bytes()).unwrap();
+        assert_eq!(
+            rows[0].booked_on,
+            NaiveDate::from_ymd_opt(2024, 1, 2).unwrap()
+        );
+        assert!(parse_booked_transactions(
+            &test_account_id(),
+            statement.replace(":62F:C241231", ":62F:C250202").as_bytes()
+        )
+        .is_err());
+        assert!(parse_booked_transactions(
+            &test_account_id(),
+            statement.replace(":60F:C240101", ":60F:C000000").as_bytes()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn zero_intermediate_closing_date_is_never_an_inference_bound() {
+        let statement = ":20:REF\r\n:25:12345678/1\r\n:28C:1\r\n\
+:60F:C240101EUR100,00\r\n:62M:C000000EUR100,00\r\n";
+        assert!(parse_booked_transactions(&test_account_id(), statement.as_bytes()).is_ok());
+        assert!(parse_booked_transactions(
+            &test_account_id(),
+            statement.replace(":62M:", ":62F:").as_bytes()
+        )
+        .is_err());
+        assert!(parse_booked_transactions(
+            &test_account_id(),
+            statement
+                .replace(":62M:", ":61:2401010101D1,00NMSCREF//BANK\r\n:62M:")
+                .as_bytes()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn structured_details_join_physical_lines_but_plain_text_is_unchanged() {
+        let text = ":20:REF\r\n:25:12345678/1\r\n:28C:1\r\n\
+:60F:C240101EUR100,00\r\n:61:2401010101D1,00NMSCREF//BANK\r\n\
+:86:051?20first?60sec\r\nond?61third?62fourth?6\r\n3fifth\r\n\
+:62F:C240101EUR99,00\r\n";
+        let rows = parse_booked_transactions(&test_account_id(), text.as_bytes()).unwrap();
+        assert!(rows[0].description.contains("secondthirdfourthfifth"));
+        let plain = text.replace(
+            ":86:051?20first?60sec\r\nond?61third?62fourth?6\r\n3fifth",
+            ":86:plain ?63 text\r\ncontinued",
+        );
+        let input = mt940_parser_input(&plain).unwrap();
+        assert!(input.contains(":86:plain ?63 text\r\ncontinued\r\n"));
     }
 
     #[test]

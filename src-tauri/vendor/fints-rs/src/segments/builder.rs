@@ -103,11 +103,11 @@ pub(crate) fn hnhbs(segment_number: u16, message_number: u16) -> Vec<DEG> {
 // ---- HNVSK (Verschlüsselungskopf) - Encryption Header, version 3 ----
 
 /// Build HNVSK:998:3 with PinTan dummy encryption parameters.
-pub(crate) fn hnvsk(blz: &str, user_id: &str, system_id: &str) -> Vec<DEG> {
+pub(crate) fn hnvsk(blz: &str, user_id: &str, system_id: &str, security_function: &str) -> Vec<DEG> {
     vec![
         seg_header("HNVSK", 998, 3),
-        // Security profile: PIN:1
-        deg(vec![de_text("PIN"), de_text("1")]),
+        // Two-step security functions use PIN profile version 2.
+        deg(vec![de_text("PIN"), de_text(if security_function == "999" { "1" } else { "2" })]),
         // Security function: 998 (encryption)
         deg1(de_text("998")),
         // Security role: 1 = ISS (issuer)
@@ -170,8 +170,8 @@ pub(crate) fn hnshk(
 ) -> Vec<DEG> {
     vec![
         seg_header("HNSHK", segment_number, 4),
-        // Security profile: PIN:1
-        deg(vec![de_text("PIN"), de_text("1")]),
+        // Two-step security functions use PIN profile version 2.
+        deg(vec![de_text("PIN"), de_text(if security_function == "999" { "1" } else { "2" })]),
         // Security function (e.g. "999" for one-step, "912" for pushTAN)
         deg1(de_text(security_function)),
         // Security reference (random number linking HNSHK <-> HNSHA)
