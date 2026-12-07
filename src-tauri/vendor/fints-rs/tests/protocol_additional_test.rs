@@ -112,6 +112,21 @@ fn test_response_code_3920_parameters() {
     }
 }
 
+#[test]
+fn empty_security_function_positions_are_not_selected() {
+    let params = vec!["999".into(), "".into(), "942".into(), "".into()];
+    let ResponseCodeKind::AllowedSecurityFunctions(functions) = ResponseCodeKind::from_code("3920", &params) else {
+        panic!("expected allowed functions");
+    };
+    assert_eq!(functions, vec![SecurityFunction::new("999"), SecurityFunction::new("942")]);
+    let mut bank = BankParams::new();
+    bank.allowed_security_functions = vec![SecurityFunction::new("999")];
+    bank.select_security_function();
+    assert_eq!(bank.selected_security_function, SecurityFunction::new("999"));
+    let kind = ResponseCodeKind::from_code("3040", &["".into(), "next".into()]);
+    assert_eq!(kind, ResponseCodeKind::Touchdown(TouchdownPoint::new("")));
+}
+
 // ─── Task A.6: 3040 with parameter produces Touchdown ────────────────────────
 
 #[test]

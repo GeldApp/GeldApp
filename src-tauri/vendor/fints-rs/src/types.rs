@@ -243,6 +243,7 @@ impl ResponseCodeKind {
             "3920" => Self::AllowedSecurityFunctions(
                 parameters
                     .iter()
+                    .filter(|s| !s.is_empty())
                     .map(|s| SecurityFunction::new(s))
                     .collect(),
             ),

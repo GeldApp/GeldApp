@@ -278,6 +278,41 @@ async fn malformed_upd_fails_account_discovery() {
 }
 
 #[tokio::test]
+async fn authentication_failure_precedes_malformed_parameters() {
+    let (child, port) = spawn_mock_server_scenario("auth_malformed_upd").expect("mock server");
+    let _guard = MockServerGuard(child);
+    assert!(matches!(mock_dialog(port).sync().await, Err(fints::FinTSError::PinWrong)));
+    assert!(matches!(mock_dialog(port).init().await, Err(fints::FinTSError::PinWrong)));
+    assert!(matches!(mock_dialog(port).init_no_tan().await, Err(fints::FinTSError::PinWrong)));
+}
+
+#[tokio::test]
+async fn no_entries_is_valid_only_for_the_initial_request() {
+    for scenario in ["no_entry_first", "no_entry_continuation"] {
+        let (child, port) = spawn_mock_server_scenario(scenario).expect("mock server");
+        let _guard = MockServerGuard(child);
+        let (synced, _) = mock_dialog(port).sync().await.expect("sync");
+        let (params, sys_id) = synced.end().await.expect("end");
+        let (mut open, _) = mock_dialog(port).with_system_id(&sys_id)
+            .with_params(&params).init_no_tan().await.expect("init");
+        let account = Account::new("DE17123456780000000001", "GENODE23X42").unwrap();
+        let start = chrono::NaiveDate::from_ymd_opt(2015, 1, 1).unwrap();
+        let end = chrono::NaiveDate::from_ymd_opt(2015, 12, 31).unwrap();
+        let first = open.transactions(&account, start, end, None).await.expect("first page");
+        let TransactionResult::Success(page) = first else { panic!("unexpected TAN") };
+        if scenario == "no_entry_first" {
+            assert!(page.booked.is_empty());
+            assert!(page.touchdown.is_none());
+        } else {
+            let point = page.touchdown.expect("continuation");
+            assert!(matches!(open.transactions(&account, start, end, Some(&point)).await,
+                Err(fints::FinTSError::Parse(_))));
+        }
+        open.end().await.expect("end");
+    }
+}
+
+#[tokio::test]
 async fn missing_hikaz_fails_first_and_continuation_pages() {
     for scenario in ["missing_first", "missing_continuation"] {
         let (child, port) = spawn_mock_server_scenario(scenario).expect("mock server");

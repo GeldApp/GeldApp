@@ -730,12 +730,12 @@ impl Dialog<New> {
 
         let response = self.send_segments(&segments).await?;
         self.extract_dialog_id(&response);
-        self.params.ingest_response(&response, &mut self.system_id)?;
 
         if let Err(error) = response.check_errors() {
             let _ = self.send_end().await;
             return Err(error);
         }
+        self.params.ingest_response(&response, &mut self.system_id)?;
         if response.needs_tan() {
             let _ = self.send_end().await;
             return Err(FinTSError::TanRequired);
@@ -770,11 +770,11 @@ impl Dialog<New> {
 
         let response = self.send_segments(&segments).await?;
         self.extract_dialog_id(&response);
-        self.params.ingest_response(&response, &mut self.system_id)?;
         if let Err(error) = response.check_errors() {
             let _ = self.send_end().await;
             return Err(error);
         }
+        self.params.ingest_response(&response, &mut self.system_id)?;
 
         if response.all_codes().any(|code| matches!(code.kind, ResponseCodeKind::AllowedSecurityFunctions(_)))
             && !response.allowed_security_functions().contains(&self.params.selected_security_function)
@@ -831,11 +831,11 @@ impl Dialog<New> {
 
         let response = self.send_segments(&segments).await?;
         self.extract_dialog_id(&response);
-        self.params.ingest_response(&response, &mut self.system_id)?;
         if let Err(error) = response.check_errors() {
             let _ = self.send_end().await;
             return Err(error);
         }
+        self.params.ingest_response(&response, &mut self.system_id)?;
         if response.all_codes().any(|code| matches!(code.kind, ResponseCodeKind::AllowedSecurityFunctions(_)))
             && !response.allowed_security_functions().contains(&self.params.selected_security_function)
         {
@@ -1062,7 +1062,7 @@ fn validated_touchdown(response: &Response) -> Result<Option<TouchdownPoint>> {
     Ok(touchdown)
 }
 
-fn transaction_data(response: &Response, touchdown: Option<&TouchdownPoint>) -> Result<Mt940ExtractedData> {
+fn transaction_data(response: &Response, touchdown: Option<&TouchdownPoint>, is_first: bool) -> Result<Mt940ExtractedData> {
     let no_entries = response.segments.iter()
         .filter(|s| s.segment_type() == "HIRMS" && s.segment_reference() == Some(3))
         .any(|s| ResponseCode::parse_from_segment(s).is_ok_and(|codes| codes.iter().any(|c| c.code() == "3010")));
@@ -1075,7 +1075,7 @@ fn transaction_data(response: &Response, touchdown: Option<&TouchdownPoint>) -> 
     } else {
         Mt940ExtractedData { booked: Vec::new(), pending: Vec::new() }
     };
-    if data.booked.is_empty() && (!no_entries || touchdown.is_some()) {
+    if data.booked.is_empty() && (!is_first || !no_entries || touchdown.is_some()) {
         return Err(FinTSError::Parse("Empty HIKAZ without final no-entry status".into()));
     }
     Ok(data)
@@ -1247,7 +1247,7 @@ impl Dialog<Open> {
         validate_transaction_warnings(&response)?;
 
         let td = transaction_touchdown(&response)?;
-        let mt940 = transaction_data(&response, td.as_ref())?;
+        let mt940 = transaction_data(&response, td.as_ref(), is_first)?;
 
         Ok(TransactionResult::Success(TransactionPage {
             booked: Mt940Data(mt940.booked),
@@ -1594,8 +1594,9 @@ mod tan_requirement_tests {
                 global_codes: Vec::new(),
                 segment_codes: Vec::new(),
             };
-            assert_eq!(transaction_data(&response, None).is_ok(), allowed);
-            assert!(transaction_data(&response, Some(&TouchdownPoint::new("next"))).is_err());
+            assert_eq!(transaction_data(&response, None, true).is_ok(), allowed);
+            assert!(transaction_data(&response, None, false).is_err());
+            assert!(transaction_data(&response, Some(&TouchdownPoint::new("next")), true).is_err());
         }
     }
 
@@ -1612,7 +1613,8 @@ mod tan_requirement_tests {
         ] {
             let response = Response { segments: parser::parse_message(wire.as_bytes()).unwrap(),
                 global_codes: Vec::new(), segment_codes: Vec::new() };
-            assert_eq!(transaction_data(&response, None).is_ok(), allowed, "{wire}");
+            assert_eq!(transaction_data(&response, None, true).is_ok(), allowed, "{wire}");
+            assert_eq!(transaction_data(&response, None, false).is_ok(), allowed && wire.contains("@3@abc"), "{wire}");
         }
         for (wire, allowed) in [
             ("HIRMS:4:2:3+3040::More:next'", true),

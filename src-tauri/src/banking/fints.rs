@@ -439,21 +439,29 @@ fn parse_booked_transactions(
         cleaned.push_str("\r\n");
     }
     validate_mt940_sequence(&cleaned)?;
-    let mut unstructured_999 = Vec::new();
+    let mut numeric_details = Vec::new();
     let mut in_entry = false;
     for line in cleaned.lines() {
         if line.starts_with(":61:") {
-            unstructured_999.push(false);
+            numeric_details.push(None);
             in_entry = true;
-        } else if in_entry && line.starts_with(":86:999") {
-            if let Some(last) = unstructured_999.last_mut() {
-                *last = true;
+        } else if in_entry {
+            if let Some(field) = line.strip_prefix(":86:") {
+                if field
+                    .as_bytes()
+                    .get(..3)
+                    .is_some_and(|code| code.iter().all(u8::is_ascii_digit))
+                {
+                    if let Some(last) = numeric_details.last_mut() {
+                        *last = field.chars().next();
+                    }
+                }
+            } else if line.starts_with(':') {
+                in_entry = false;
             }
-        } else if line.starts_with(':') && !line.starts_with(":86:") {
-            in_entry = false;
         }
     }
-    let mut unstructured_999 = unstructured_999.into_iter();
+    let mut numeric_details = numeric_details.into_iter();
     let entry_dates = mt940_entry_dates(&cleaned)?;
     let parser_input = mt940_parser_input(&cleaned)?;
     let statements = mt940::parse_mt940(&parser_input).map_err(|_| ConnectorError::OtherFailure)?;
@@ -488,9 +496,7 @@ fn parse_booked_transactions(
             return Err(ConnectorError::OtherFailure);
         }
         for mut entry in statement.statement_lines {
-            let is_unstructured_999 = unstructured_999
-                .next()
-                .ok_or(ConnectorError::OtherFailure)?;
+            let numeric_detail = numeric_details.next().ok_or(ConnectorError::OtherFailure)?;
             if entry.funds_code.as_deref().is_some_and(|code| code != "R") {
                 return Err(ConnectorError::OtherFailure);
             }
@@ -516,14 +522,6 @@ fn parse_booked_transactions(
             running_balance = running_balance
                 .checked_add(i128::from(amount_minor_units))
                 .ok_or(ConnectorError::OtherFailure)?;
-            if is_unstructured_999
-                && !matches!(
-                    &entry.information_to_account_owner,
-                    Some(mt940::InformationToAccountOwner::Plain(_))
-                )
-            {
-                return Err(ConnectorError::OtherFailure);
-            }
             let mut description_parts = Vec::new();
             match entry.information_to_account_owner {
                 Some(mt940::InformationToAccountOwner::Structured {
@@ -541,11 +539,10 @@ fn parse_booked_transactions(
                     ]);
                 }
                 Some(mt940::InformationToAccountOwner::Plain(mut text)) => {
-                    if is_unstructured_999 {
-                        if !text.starts_with("X99") {
-                            return Err(ConnectorError::OtherFailure);
+                    if text.starts_with('X') {
+                        if let Some(first) = numeric_detail {
+                            text.replace_range(..1, &first.to_string());
                         }
-                        text.replace_range(..1, "9");
                     }
                     description_parts.push(Some(text));
                 }
@@ -752,7 +749,6 @@ fn mt940_parser_input(text: &str) -> Result<String, ConnectorError> {
                     && bytes
                         .get(4..6)
                         .is_some_and(|tag| tag.iter().all(u8::is_ascii_digit))
-                    && bytes.len() > 6
             });
         }
         if let Some(field) = line.strip_prefix(":61:") {
@@ -808,7 +804,35 @@ fn mt940_parser_input(text: &str) -> Result<String, ConnectorError> {
         }
         parser_input.push_str("\r\n");
     }
-    Ok(parser_input)
+    // The upstream structured grammar accepts prefixes, so an empty subfield
+    // can hide everything after it. Preserve such fields as plain text instead.
+    let mut safe_input = String::with_capacity(parser_input.len());
+    for line in parser_input.lines() {
+        if let Some(field) = line.strip_prefix(":86:") {
+            let bytes = field.as_bytes();
+            let structured = bytes
+                .get(..3)
+                .is_some_and(|code| code.iter().all(u8::is_ascii_digit))
+                && bytes.get(3) == Some(&b'?');
+            let empty_subfield = bytes.windows(3).enumerate().any(|(i, tag)| {
+                tag[0] == b'?'
+                    && tag[1..].iter().all(u8::is_ascii_digit)
+                    && (i + 3 == bytes.len()
+                        || bytes.get(i + 3..i + 6).is_some_and(|next| {
+                            next[0] == b'?' && next[1..].iter().all(u8::is_ascii_digit)
+                        }))
+            });
+            if structured && empty_subfield {
+                safe_input.push_str(":86:X");
+                safe_input.push_str(&field[1..]);
+                safe_input.push_str("\r\n");
+                continue;
+            }
+        }
+        safe_input.push_str(line);
+        safe_input.push_str("\r\n");
+    }
+    Ok(safe_input)
 }
 
 fn account_bic(account_blz: &str, iban: &str) -> Option<&'static str> {
@@ -1506,6 +1530,22 @@ mod fints_rs_adapter_tests {
         assert!(rows[0].description.contains("secondthirdfourthfifth"));
         let invalid = String::from_utf8_lossy(statement).replace("D1,00", "D1,001");
         assert!(parse_booked_transactions(&test_account_id(), invalid.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn preserves_structured_details_with_empty_subfields() {
+        let statement = ":20:REF\r\n:25:12345678/1\r\n:28C:1\r\n\
+:60F:C240101EUR100,00\r\n:61:2401010101D1,00NMSCREF//BANK\r\n\
+:86:051?20payment?31?32Bank\r\n:62F:C240101EUR99,00\r\n";
+        for field in [
+            "051?20payment?31?32Bank",
+            "051?31?32Bank",
+            "051?20payment?31",
+        ] {
+            let input = statement.replace("051?20payment?31?32Bank", field);
+            let rows = parse_booked_transactions(&test_account_id(), input.as_bytes()).unwrap();
+            assert_eq!(rows[0].description, field);
+        }
     }
 
     #[test]

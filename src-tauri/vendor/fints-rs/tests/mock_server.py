@@ -96,12 +96,15 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                         b"HIUPD:58:6:4+1::280:12345678+DE17123456780000000001+test1++EUR+Fullname++Girokonto++HKSAL:1+HKKAZ:1+HKSPA:1'"
                         b"HIUPD:59:6:4+2::280:12345678+DE87123456780000000002+test1++EUR+Fullname++Tagesgeld++HKSAL:1+HKKAZ:1+HKSPA:1'"
                     )
-                    if scenario == "malformed_upd":
+                    if scenario in ("malformed_upd", "auth_malformed_upd"):
                         segments.append(b"HIUPD:60:6:4+broken'")
                     if scenario == "missing_account_number":
                         segments.append(
                             b"HIUPD:60:6:4+::280:12345678+DE60123456780000000003+test1++EUR+Fullname++Girokonto'"
                         )
+
+                if scenario == "auth_malformed_upd":
+                    responses.append(b"9910::Invalid PIN")
 
                 if pin == "3938":
                     responses.append(
@@ -235,13 +238,15 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                     result.append("HIRMS::2:{segno}+3076::SCA exemption'".format(segno=segno).encode("ascii"))
 
 
-                if startat + 1 < len(transactions):
+                if startat + 1 < len(transactions) and scenario != "no_entry_first":
                     point = "::2" if scenario == "empty_first_touchdown" else ":{next}".format(next=startat + 1)
                     result.append(
                         "HIRMS::2:{segno}+3040::Es liegen weitere Informationen vor{point}'".format(
                             segno=segno, point=point
                         ).encode("iso-8859-1")
                     )
+                elif scenario in ("no_entry_first", "no_entry_continuation"):
+                    result.append("HIRMS::2:{segno}+3010::No entries'".format(segno=segno).encode("ascii"))
                 else:
                     result.append(
                         "HIRMS::2:{segno}+0010::Umsaetze geliefert'".format(
@@ -249,8 +254,8 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                         ).encode("us-ascii")
                     )
 
-                if not (scenario == "missing_first" or
-                        scenario == "missing_continuation" and startat > 0):
+                if not (scenario in ("missing_first", "no_entry_first") or
+                        scenario in ("missing_continuation", "no_entry_continuation") and startat > 0):
                     tx = b"\r\n".join([b""] + transactions[startat] + [b""])
                     result.append(
                         "HIKAZ::7:{segno}+@{len}@".format(segno=segno, len=len(tx)).encode(
