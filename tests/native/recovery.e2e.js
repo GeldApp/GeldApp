@@ -26,7 +26,7 @@ describe('native vault recovery', () => {
     await recovery.$('button*=Recover previous snapshot').click();
     const error = await $('p[role="alert"]');
     await error.waitForDisplayed({ timeout: 30_000 });
-    assert.match(await error.getText(), /Could not recover previous vault/i);
+    assert.match(await error.getText(), /^Could not unlock previous vault\. Check your passphrase\.$/);
     assert.ok((await $('h1').getText()).includes('Welcome back.'), 'failed recovery must remain locked');
     assert.deepEqual(fs.readFileSync(currentPath), corruptedCurrent, 'failed recovery must preserve the damaged current file');
     assert.deepEqual(fs.readFileSync(previousPath), originalPrevious, 'failed recovery must preserve the previous snapshot');
