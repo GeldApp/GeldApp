@@ -1,6 +1,8 @@
 //! Read-only native bank connector boundary. This module contains no transport,
 //! credential handling, payments, or ledger integration.
 
+mod fints;
+pub use fints::FinTsConnector;
 use std::{future::Future, time::Duration};
 
 use chrono::NaiveDate;
