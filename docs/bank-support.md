@@ -18,6 +18,8 @@ This is an operation-level boundary, not a claim that any particular bank works 
 
 The adapter uses only the typed protocol API and direct `Dialog` operations. It does not use `BankOps`, `Flow`, or the DKB API: those high-level fetch/challenge paths are not used because they can discard MT940 parse failures or partial TAN results. `BankParams` exposes the HIUPD records following initialization; the library has no public typed standalone HISPA request/parser in this version. Cargo patches the pinned MIT-licensed `fints-rs` 0.2.0 release to `src-tauri/vendor/fints-rs` for the transport/TAN protections and explicit BPD-version lookup.
 
+History fails closed on unknown HKKAZ warnings, as they may signal a shortened retention period, and on recognized coverage warnings in status text or parameters. Consecutive statements must carry the same signed balance, including across final statement boundaries. These checks cannot prove coverage when a bank silently omits transactions without a warning. The [Subsembly FinTS dummy documentation](https://subsembly.com/download/FinTS.Server.Dummy.pdf) describes a shortened HKKAZ range reported by an unspecified `3xxx` warning.
+
 Production FinTS requires a GeldApp consumer-product registration. The registered product ID must be sent in `Produktbezeichnung`; a library/kernel ID is not valid for production. Registration normally takes 10–15 working days. No registered GeldApp ID or live credentials are available here, so no production connection was attempted. See [official product registration](https://www.fints.org/de/hersteller/produktregistrierung) and the [registration FAQ](https://www.fints.org/de/hersteller/faq-produktregistrierung).
 
 ## Institution matrix

@@ -462,13 +462,7 @@ impl ResponseCode {
                 ));
             }
             let text = d.get_str(2);
-            let mut params = Vec::new();
-            for j in 3..d.len() {
-                let p = d.get(j).as_text();
-                if !p.is_empty() {
-                    params.push(p);
-                }
-            }
+            let params: Vec<_> = (3..d.len()).map(|j| d.get(j).as_text()).collect();
             codes.push(ResponseCode {
                 kind: ResponseCodeKind::from_code(&code, &params),
                 text,

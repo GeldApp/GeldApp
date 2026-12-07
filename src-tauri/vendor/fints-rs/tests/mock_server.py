@@ -204,12 +204,42 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                 ]
                 if scenario == "non_eur_closing":
                     transactions[1][-2] = b":62F:C150301USD1423,60"
+                if scenario == "broken_balance_chain":
+                    transactions[1][4] = b":60F:C150301EUR1224,57"
+                    transactions[1][-2] = b":62F:C150301EUR1424,60"
+                if scenario == "signed_balance_chain":
+                    transactions[0][4] = b":60F:D150101EUR1405,91"
+                    transactions[0][-2] = b":62F:D150101EUR1223,57"
+                    transactions[1][4] = b":60F:D150301EUR1223,57"
+                    transactions[1][-2] = b":62F:D150301EUR1023,54"
+                if scenario == "signed_balance_mismatch":
+                    transactions[1][4] = b":60F:D150301EUR1223,57"
+                    transactions[1][-2] = b":62F:D150301EUR1023,54"
+                if scenario in ("empty_statement", "reversed_empty_statement"):
+                    opening = b":60F:C150301EUR1,00"
+                    if scenario == "reversed_empty_statement":
+                        opening = b":60F:C150302EUR1,00"
+                    transactions = [[
+                        b":20:EMPTY", b":25:12345678/0000000001", b":28C:1",
+                        opening, b":62F:C150301EUR1,00",
+                    ]]
+                if scenario == "coverage_warning_first" and startat == 0 or scenario == "coverage_warning_later" and startat > 0:
+                    result.append(
+                        "HIRMS::2:{segno}+3072::Umsatzdaten ab 01.03.2015 bereitgestellt'".format(segno=segno).encode("ascii")
+                    )
+                if scenario == "coverage_warning_parameter" and startat > 0:
+                    result.append(
+                        "HIRMS::2:{segno}+3060::Warnung:Umsatzdaten ab 01.03.2015 bereitgestellt'".format(segno=segno).encode("ascii")
+                    )
+                if scenario == "known_warning" and startat == 0:
+                    result.append("HIRMS::2:{segno}+3076::SCA exemption'".format(segno=segno).encode("ascii"))
 
 
                 if startat + 1 < len(transactions):
+                    point = "::2" if scenario == "empty_first_touchdown" else ":{next}".format(next=startat + 1)
                     result.append(
-                        "HIRMS::2:{segno}+3040::Es liegen weitere Informationen vor:{next}'".format(
-                            segno=segno, next=startat + 1
+                        "HIRMS::2:{segno}+3040::Es liegen weitere Informationen vor{point}'".format(
+                            segno=segno, point=point
                         ).encode("iso-8859-1")
                     )
                 else:

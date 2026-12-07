@@ -1053,7 +1053,7 @@ fn validated_touchdown(response: &Response) -> Result<Option<TouchdownPoint>> {
     if response.all_codes().any(ResponseCode::is_touchdown)
         && !touchdown
             .as_ref()
-            .is_some_and(|point| !point.as_str().is_empty())
+            .is_some_and(|point| !point.as_str().trim().is_empty())
     {
         return Err(FinTSError::Parse(
             "FinTS continuation response is missing a touchdown point".into(),
@@ -1081,6 +1081,38 @@ fn transaction_data(response: &Response, touchdown: Option<&TouchdownPoint>) -> 
     Ok(data)
 }
 
+// HKKAZ does not provide a complete-history indicator. Unknown warnings may
+// report a retention cutoff (the Subsembly dummy documents this as 3xxx), so
+// only statuses with known non-coverage semantics are safe to accept.
+fn validate_transaction_warnings(response: &Response) -> Result<()> {
+    for seg in response.segments.iter().filter(|s| matches!(s.segment_type(), "HIRMG" | "HIRMS")) {
+        for i in 1..seg.deg_count() {
+            let group = seg.deg(i);
+            let code = group.get_str(0);
+            if !code.starts_with('3') {
+                continue;
+            }
+            if !matches!(code.as_str(), "3000" | "3010" | "3040" | "3060" | "3076" | "3920") {
+                return Err(FinTSError::Parse("Unrecognized HKKAZ warning may indicate incomplete history".into()));
+            }
+            // Some banks put the coverage warning in a generic status or parameter.
+            for j in 2..group.len() {
+                let value = group.get_str(j).to_lowercase();
+                if value.contains("umsatzdaten ab")
+                    || value.contains("umsätze ab")
+                    || value.contains("umsaetze ab")
+                    || value.contains("speicherzeitraum")
+                    || value.contains("retention period")
+                    || value.contains("transactions available from")
+                {
+                    return Err(FinTSError::Parse("HKKAZ reports incomplete history".into()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn transaction_touchdown(response: &Response) -> Result<Option<TouchdownPoint>> {
     let mut result = None;
     let mut partial = false;
@@ -1097,7 +1129,7 @@ fn transaction_touchdown(response: &Response) -> Result<Option<TouchdownPoint>> 
                     return Err(FinTSError::Parse("Ambiguous continuation status".into()));
                 }
                 if let ResponseCodeKind::Touchdown(point) = code.kind {
-                    if point.as_str().is_empty() {
+                    if point.as_str().trim().is_empty() {
                         return Err(FinTSError::Parse("Missing continuation point".into()));
                     }
                     result = Some(point);
@@ -1212,6 +1244,7 @@ impl Dialog<Open> {
         }
         // Check errors
         response.check_errors()?;
+        validate_transaction_warnings(&response)?;
 
         let td = transaction_touchdown(&response)?;
         let mt940 = transaction_data(&response, td.as_ref())?;
@@ -1585,6 +1618,9 @@ mod tan_requirement_tests {
             ("HIRMS:4:2:3+3040::More:next'", true),
             ("HIRMS:4:2:4+3040::More:next'", false),
             ("HIRMS:4:2:3+3040::More'", false),
+            ("HIRMS:4:2:3+3040::More::later'", false),
+            ("HIRMS:4:2:3+3040::More:next:later'", true),
+            ("HIRMS:4:2:3+3040::More: :later'", false),
             ("HIRMS:4:2:3+3000::Partial'", false),
             ("HIRMS:4:2:3+3000::Partial+3040::More:next'", true),
             ("HIRMS:4:2:3+3000::Partial'HIRMS:5:2:4+3040::More:next'", false),

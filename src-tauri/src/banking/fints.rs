@@ -467,6 +467,14 @@ fn parse_booked_transactions(
     let mut entry_dates = entry_dates.into_iter();
     let mut transactions = Vec::new();
     let mut ids = HashSet::new();
+    let balance_minor_units = |balance: &mt940::Balance| -> Result<i128, ConnectorError> {
+        let amount = i128::from(decimal_minor_units(balance.amount)?);
+        Ok(match balance.debit_credit_indicator {
+            mt940::DebitOrCredit::Debit => -amount,
+            mt940::DebitOrCredit::Credit => amount,
+        })
+    };
+    let mut previous_closing = None;
 
     for statement in statements {
         if statement.opening_balance.iso_currency_code != "EUR"
@@ -474,15 +482,11 @@ fn parse_booked_transactions(
         {
             return Err(ConnectorError::OtherFailure);
         }
-        let balance_minor_units = |balance: &mt940::Balance| -> Result<i128, ConnectorError> {
-            let amount = i128::from(decimal_minor_units(balance.amount)?);
-            Ok(match balance.debit_credit_indicator {
-                mt940::DebitOrCredit::Debit => -amount,
-                mt940::DebitOrCredit::Credit => amount,
-            })
-        };
         let mut running_balance = balance_minor_units(&statement.opening_balance)?;
         let closing_balance = balance_minor_units(&statement.closing_balance)?;
+        if previous_closing.is_some_and(|previous| previous != running_balance) {
+            return Err(ConnectorError::OtherFailure);
+        }
         for mut entry in statement.statement_lines {
             let is_unstructured_999 = unstructured_999
                 .next()
@@ -566,6 +570,7 @@ fn parse_booked_transactions(
         if running_balance != closing_balance {
             return Err(ConnectorError::OtherFailure);
         }
+        previous_closing = Some(closing_balance);
     }
     if entry_dates.next().is_some() {
         return Err(ConnectorError::OtherFailure);
@@ -681,11 +686,12 @@ fn mt940_entry_dates(text: &str) -> Result<Vec<Option<NaiveDate>>, ConnectorErro
             } else {
                 Some(parse_mt940_short_date(date)?)
             };
+            if opening.zip(closing).is_some_and(|(start, end)| end < start) {
+                return Err(ConnectorError::OtherFailure);
+            }
             if !pending.is_empty() {
                 let (start, end) = opening.zip(closing).ok_or(ConnectorError::OtherFailure)?;
-                if end < start {
-                    return Err(ConnectorError::OtherFailure);
-                }
+
                 for (month, day) in pending.drain(..) {
                     let mut candidate = None;
                     for year in start.year()..=end.year() {
@@ -1076,6 +1082,49 @@ mod fints_rs_adapter_tests {
                 .await,
             Err(ConnectorError::OtherFailure)
         );
+    }
+
+    #[tokio::test]
+    async fn connector_checks_paginated_coverage_and_balance_chain() {
+        for (scenario, expected) in [
+            ("", Ok(2)),
+            ("known_warning", Ok(2)),
+            ("signed_balance_chain", Ok(2)),
+            ("empty_statement", Ok(0)),
+            ("broken_balance_chain", Err(ConnectorError::OtherFailure)),
+            ("signed_balance_mismatch", Err(ConnectorError::OtherFailure)),
+            (
+                "reversed_empty_statement",
+                Err(ConnectorError::OtherFailure),
+            ),
+            (
+                "coverage_warning_first",
+                Err(ConnectorError::RequestFailure),
+            ),
+            (
+                "coverage_warning_later",
+                Err(ConnectorError::RequestFailure),
+            ),
+            (
+                "coverage_warning_parameter",
+                Err(ConnectorError::RequestFailure),
+            ),
+            ("empty_first_touchdown", Err(ConnectorError::RequestFailure)),
+        ] {
+            let (connector, _server) = connector_with_scenario("1234", scenario);
+            let id = test_account_id();
+            connector.accounts.lock().unwrap().insert(
+                id.clone(),
+                CachedAccount {
+                    account: Account::new("DE11123456780000000001", "GENODE23X42").unwrap(),
+                },
+            );
+            let date = NaiveDate::from_ymd_opt(2015, 3, 1).unwrap();
+            let result = connector
+                .transaction_history(&id, DateRange::new(date, date))
+                .await;
+            assert_eq!(result.map(|rows| rows.len()), expected, "{scenario}");
+        }
     }
 
     #[tokio::test]
