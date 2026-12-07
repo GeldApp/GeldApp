@@ -735,10 +735,20 @@ impl Dialog<New> {
             let _ = self.send_end().await;
             return Err(error);
         }
-        self.params.ingest_response(&response, &mut self.system_id)?;
         if response.needs_tan() {
             let _ = self.send_end().await;
             return Err(FinTSError::TanRequired);
+        }
+        let assigned = response.find_segment("HISYN")
+            .map(parse_hisyn_system_id)
+            .is_some_and(|id| !id.trim().is_empty() && id.trim() != "0");
+        if !assigned {
+            let _ = self.send_end().await;
+            return Err(FinTSError::Parse("Synchronization did not assign a system ID".into()));
+        }
+        if let Err(error) = self.params.ingest_response(&response, &mut self.system_id) {
+            let _ = self.send_end().await;
+            return Err(error);
         }
         self.require_dialog_id()?;
 
@@ -773,6 +783,10 @@ impl Dialog<New> {
         if let Err(error) = response.check_errors() {
             let _ = self.send_end().await;
             return Err(error);
+        }
+        if response.needs_tan() && response.get_tan_challenge().is_none() {
+            let _ = self.send_end().await;
+            return Err(FinTSError::TanRequired);
         }
         self.params.ingest_response(&response, &mut self.system_id)?;
 
@@ -835,6 +849,10 @@ impl Dialog<New> {
             let _ = self.send_end().await;
             return Err(error);
         }
+        if response.needs_tan() {
+            let _ = self.send_end().await;
+            return Err(FinTSError::TanRequired);
+        }
         self.params.ingest_response(&response, &mut self.system_id)?;
         if response.all_codes().any(|code| matches!(code.kind, ResponseCodeKind::AllowedSecurityFunctions(_)))
             && !response.allowed_security_functions().contains(&self.params.selected_security_function)
@@ -843,10 +861,6 @@ impl Dialog<New> {
             return Err(FinTSError::Parse(
                 "Bank no longer allows the active security function".into(),
             ));
-        }
-        if response.needs_tan() {
-            let _ = self.send_end().await;
-            return Err(FinTSError::TanRequired);
         }
         if let Err(error) = response.check_errors() {
             let _ = self.send_end().await;
@@ -1066,6 +1080,9 @@ fn transaction_data(response: &Response, touchdown: Option<&TouchdownPoint>, is_
     let no_entries = response.segments.iter()
         .filter(|s| s.segment_type() == "HIRMS" && s.segment_reference() == Some(3))
         .any(|s| ResponseCode::parse_from_segment(s).is_ok_and(|codes| codes.iter().any(|c| c.code() == "3010")));
+    if no_entries && !is_first {
+        return Err(FinTSError::Parse("No-entry status on a continuation response".into()));
+    }
     let has_hikaz = response.segments.iter().any(|s| s.segment_type() == "HIKAZ");
     if response.segments.iter().any(|s| s.segment_type() == "HIKAZ" && s.segment_reference() != Some(3)) {
         return Err(FinTSError::Parse("HIKAZ does not reference the requested operation".into()));
@@ -1185,6 +1202,9 @@ impl Dialog<Open> {
         }
         // Check errors
         response.check_errors()?;
+        if response.all_codes().any(ResponseCode::is_touchdown) {
+            return Err(FinTSError::Parse("Incomplete balance response".into()));
+        }
 
         // A balance must be unambiguously tied to the account that was requested.
         if let Some(hisal) = matching_hisal(&response, account)? {

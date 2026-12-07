@@ -287,8 +287,39 @@ async fn authentication_failure_precedes_malformed_parameters() {
 }
 
 #[tokio::test]
+async fn pending_authentication_precedes_malformed_parameters() {
+    let (child, port) = spawn_mock_server_scenario("pending_malformed_upd").expect("mock server");
+    let _guard = MockServerGuard(child);
+    assert!(matches!(mock_dialog(port).sync().await, Err(fints::FinTSError::TanRequired)));
+    assert!(matches!(mock_dialog(port).init().await, Err(fints::FinTSError::TanRequired)));
+    assert!(matches!(mock_dialog(port).init_no_tan().await, Err(fints::FinTSError::TanRequired)));
+}
+
+#[tokio::test]
+async fn synchronization_requires_new_system_id_in_response() {
+    for scenario in ["missing_hisyn", "zero_hisyn", "empty_hisyn"] {
+        let (child, port) = spawn_mock_server_scenario(scenario).expect("mock server");
+        let _guard = MockServerGuard(child);
+        assert!(matches!(mock_dialog(port).with_system_id(&fints::SystemId::new("old"))
+            .sync().await, Err(fints::FinTSError::Parse(_))), "{scenario}");
+    }
+}
+
+#[tokio::test]
+async fn partial_balance_is_not_final() {
+    let (child, port) = spawn_mock_server_scenario("partial_balance").expect("mock server");
+    let _guard = MockServerGuard(child);
+    let (synced, _) = mock_dialog(port).sync().await.expect("sync");
+    let (params, sys_id) = synced.end().await.expect("end");
+    let (mut open, _) = mock_dialog(port).with_system_id(&sys_id)
+        .with_params(&params).init_no_tan().await.expect("init");
+    let account = Account::new("DE17123456780000000001", "GENODE23X42").unwrap();
+    assert!(matches!(open.balance(&account).await, Err(fints::FinTSError::Parse(_))));
+}
+
+#[tokio::test]
 async fn no_entries_is_valid_only_for_the_initial_request() {
-    for scenario in ["no_entry_first", "no_entry_continuation"] {
+    for scenario in ["no_entry_first", "no_entry_continuation", "no_entry_continuation_with_data"] {
         let (child, port) = spawn_mock_server_scenario(scenario).expect("mock server");
         let _guard = MockServerGuard(child);
         let (synced, _) = mock_dialog(port).sync().await.expect("sync");

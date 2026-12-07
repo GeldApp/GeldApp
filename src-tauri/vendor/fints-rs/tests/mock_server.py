@@ -96,7 +96,7 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                         b"HIUPD:58:6:4+1::280:12345678+DE17123456780000000001+test1++EUR+Fullname++Girokonto++HKSAL:1+HKKAZ:1+HKSPA:1'"
                         b"HIUPD:59:6:4+2::280:12345678+DE87123456780000000002+test1++EUR+Fullname++Tagesgeld++HKSAL:1+HKKAZ:1+HKSPA:1'"
                     )
-                    if scenario in ("malformed_upd", "auth_malformed_upd"):
+                    if scenario in ("malformed_upd", "auth_malformed_upd", "pending_malformed_upd"):
                         segments.append(b"HIUPD:60:6:4+broken'")
                     if scenario == "missing_account_number":
                         segments.append(
@@ -105,6 +105,8 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
 
                 if scenario == "auth_malformed_upd":
                     responses.append(b"9910::Invalid PIN")
+                if scenario == "pending_malformed_upd":
+                    responses.append(b"0030::TAN required")
 
                 if pin == "3938":
                     responses.append(
@@ -121,9 +123,13 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                 result.append(b"HIRMS::2:" + b"+".join(responses) + b"'")
                 result.extend(segments)
 
-            if b"HKSYN:" in message:
+            if b"HKSYN:" in message and scenario != "missing_hisyn":
                 system_id = "{};{:05d}".format(system_prefix, len(systems) + 1)
                 systems[system_id] = {}
+                if scenario == "zero_hisyn":
+                    system_id = "0"
+                elif scenario == "empty_hisyn":
+                    system_id = ""
                 result.append("HISYN::4:5+{}'".format(system_id).encode("us-ascii"))
 
             if b"HKSPA:" in message:
@@ -135,9 +141,10 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
             hksal = re.search(rb"HKSAL:(\d+):(\d+)", message)
             if hksal:
                 segno = hksal.group(1).decode("us-ascii")
+                status = "3040::Teilweise ausgefuehrt:next" if scenario == "partial_balance" else "0010::Saldo ermittelt"
                 result.append(
-                    "HIRMS::2:{segno}+0010::Saldo ermittelt'".format(
-                        segno=segno
+                    "HIRMS::2:{segno}+{status}'".format(
+                        segno=segno, status=status
                     ).encode("us-ascii")
                 )
                 booked = "-12,00" if scenario == "negative_booked" else "1523,42"
@@ -245,7 +252,7 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                             segno=segno, point=point
                         ).encode("iso-8859-1")
                     )
-                elif scenario in ("no_entry_first", "no_entry_continuation"):
+                elif scenario in ("no_entry_first", "no_entry_continuation", "no_entry_continuation_with_data"):
                     result.append("HIRMS::2:{segno}+3010::No entries'".format(segno=segno).encode("ascii"))
                 else:
                     result.append(

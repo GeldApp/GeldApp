@@ -735,7 +735,8 @@ fn mt940_parser_input(text: &str) -> Result<String, ConnectorError> {
     let mut parser_input = String::with_capacity(text.len());
     let mut statement_count = 0;
     let mut structured_details = false;
-    for line in text.lines() {
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
         if line.starts_with(":20:") {
             statement_count += 1;
         }
@@ -750,6 +751,28 @@ fn mt940_parser_input(text: &str) -> Result<String, ConnectorError> {
                         .get(4..6)
                         .is_some_and(|tag| tag.iter().all(u8::is_ascii_digit))
             });
+            if structured_details {
+                let mut field = line[4..].to_owned();
+                for continuation in lines.clone().take_while(|next| !next.starts_with(':')) {
+                    field.push_str(continuation);
+                }
+                let bytes = field.as_bytes();
+                let empty_subfield = bytes.windows(3).enumerate().any(|(i, tag)| {
+                    tag[0] == b'?'
+                        && tag[1..].iter().all(u8::is_ascii_digit)
+                        && (i + 3 == bytes.len()
+                            || bytes.get(i + 3..i + 6).is_some_and(|next| {
+                                next[0] == b'?' && next[1..].iter().all(u8::is_ascii_digit)
+                            }))
+                });
+                if empty_subfield {
+                    parser_input.push_str(":86:X");
+                    parser_input.push_str(&line[5..]);
+                    parser_input.push_str("\r\n");
+                    structured_details = false;
+                    continue;
+                }
+            }
         }
         if let Some(field) = line.strip_prefix(":61:") {
             let bytes = field.as_bytes();
@@ -804,35 +827,7 @@ fn mt940_parser_input(text: &str) -> Result<String, ConnectorError> {
         }
         parser_input.push_str("\r\n");
     }
-    // The upstream structured grammar accepts prefixes, so an empty subfield
-    // can hide everything after it. Preserve such fields as plain text instead.
-    let mut safe_input = String::with_capacity(parser_input.len());
-    for line in parser_input.lines() {
-        if let Some(field) = line.strip_prefix(":86:") {
-            let bytes = field.as_bytes();
-            let structured = bytes
-                .get(..3)
-                .is_some_and(|code| code.iter().all(u8::is_ascii_digit))
-                && bytes.get(3) == Some(&b'?');
-            let empty_subfield = bytes.windows(3).enumerate().any(|(i, tag)| {
-                tag[0] == b'?'
-                    && tag[1..].iter().all(u8::is_ascii_digit)
-                    && (i + 3 == bytes.len()
-                        || bytes.get(i + 3..i + 6).is_some_and(|next| {
-                            next[0] == b'?' && next[1..].iter().all(u8::is_ascii_digit)
-                        }))
-            });
-            if structured && empty_subfield {
-                safe_input.push_str(":86:X");
-                safe_input.push_str(&field[1..]);
-                safe_input.push_str("\r\n");
-                continue;
-            }
-        }
-        safe_input.push_str(line);
-        safe_input.push_str("\r\n");
-    }
-    Ok(safe_input)
+    Ok(parser_input)
 }
 
 fn account_bic(account_blz: &str, iban: &str) -> Option<&'static str> {
@@ -1541,11 +1536,19 @@ mod fints_rs_adapter_tests {
             "051?20payment?31?32Bank",
             "051?31?32Bank",
             "051?20payment?31",
+            "051?20payment?31?32Bank?63original",
+            "051?20payment?63original?31",
         ] {
             let input = statement.replace("051?20payment?31?32Bank", field);
             let rows = parse_booked_transactions(&test_account_id(), input.as_bytes()).unwrap();
             assert_eq!(rows[0].description, field);
         }
+        let multiline = statement.replace(
+            "051?20payment?31?32Bank",
+            "051?20payment?6\r\n3original?31?32Bank",
+        );
+        let rows = parse_booked_transactions(&test_account_id(), multiline.as_bytes()).unwrap();
+        assert_eq!(rows[0].description, "051?20payment?6\n3original?31?32Bank");
     }
 
     #[test]
