@@ -1,10 +1,10 @@
 import { useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { MAX_BACKUP_BYTES, MAX_LEDGER_BYTES, utf8ByteLength, validateLedger, type Ledger } from './domain';
-import { decryptRecoveryBackup, download, encryptRecoveryBackup, errorMessage, readUtf8File, restoreBrowserLedger, saveLedger, vaultActivity } from './storage';
+import { decryptRecoveryBackup, download, encryptRecoveryBackup, errorMessage, readUtf8File, restoreBrowserLedger, vaultActivity } from './storage';
 import { parseStrictJson } from './strict-json';
 
-async function restoreCorrectedLedger(form:HTMLFormElement,generation:number=0,isCurrent:()=>boolean=()=>true,browserSnapshot?:string) {
+async function restoreCorrectedLedger(form:HTMLFormElement,expected:string,generation?:number,isCurrent:()=>boolean=()=>true) {
  const file=new FormData(form).get('file');
  if(!(file instanceof File)||!file.size)throw new Error('Choose a corrected JSON file.');
  if(file.size>MAX_LEDGER_BYTES)throw new Error('Ledger exceeds 30 MB.');
@@ -12,7 +12,7 @@ async function restoreCorrectedLedger(form:HTMLFormElement,generation:number=0,i
  if(utf8ByteLength(text)>MAX_LEDGER_BYTES)throw new Error('Ledger exceeds 30 MB.');
  const ledger=validateLedger(parseStrictJson(text));
  if(!isCurrent())throw new Error('The vault session ended.');
- if(browserSnapshot!==undefined)await restoreBrowserLedger(ledger,browserSnapshot);else await saveLedger(ledger,generation);
+ if(generation===undefined)await restoreBrowserLedger(ledger,expected);else await invoke('restore_corrected_ledger',{generation,data:JSON.stringify(ledger),expected});
  return ledger;
 }
 
@@ -20,7 +20,7 @@ export function BrowserRecovery({raw,onRestored}:{raw:string;onRestored:(ledger:
  const [error,setError]=useState('');const [busy,setBusy]=useState(false);
  async function restore(event:FormEvent<HTMLFormElement>) {
   event.preventDefault();setError('');setBusy(true);
-  try {const ledger=await restoreCorrectedLedger(event.currentTarget,0,()=>true,raw);onRestored(ledger);}
+  try {const ledger=await restoreCorrectedLedger(event.currentTarget,raw);onRestored(ledger);}
   catch(e) {setError(`Could not restore the corrected ledger: ${errorMessage(e)}`);} finally {setBusy(false);}
  }
  return <main className="vault-screen"><section className="vault-card">
@@ -45,7 +45,7 @@ export function Recovery({raw,generation,isCurrent,onRestored,onLock}:{raw:strin
  }
  async function restore(event:FormEvent<HTMLFormElement>) {
   event.preventDefault();setError('');setBusy(true);
-  try { const ledger=await restoreCorrectedLedger(event.currentTarget,generation,isCurrent);if(isCurrent())onRestored(ledger); }
+  try { const ledger=await restoreCorrectedLedger(event.currentTarget,raw,generation,isCurrent);if(isCurrent())onRestored(ledger); }
   catch(e) { if(isCurrent())setError(`Could not restore the corrected ledger: ${errorMessage(e)}`); } finally { if(isCurrent())setBusy(false); }
  }
  async function lock() { setError('');setBusy(true);try { await onLock(); } catch(e) {setError(errorMessage(e));setBusy(false);} }

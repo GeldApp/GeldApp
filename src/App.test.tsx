@@ -33,6 +33,21 @@ beforeEach(()=>{(globalThis as typeof globalThis & {IS_REACT_ACT_ENVIRONMENT:boo
 afterEach(async()=>{await act(async()=>root.unmount());host.remove();vi.restoreAllMocks();vi.unstubAllGlobals();});
 
 describe('ledger changes in the workspace',()=>{
+ it('restores a corrected JSON copy from healthy browser settings and preserves data on invalid input',async()=>{
+  const raw=JSON.stringify(demoLedger());localStorage.setItem('geldapp.ledger.v1',raw);await mount();
+  await click(button('Settings'));await click(button('Restore corrected JSON'));
+  const input=host.querySelector<HTMLInputElement>('input[name="file"]')!;
+  const submit=async(text:string)=>{
+   const file=new File([text],'corrected.json',{type:'application/json'});
+   Object.defineProperty(file,'arrayBuffer',{value:async()=>new TextEncoder().encode(text).buffer});
+   Object.defineProperty(input,'files',{configurable:true,value:[file]});
+   await act(async()=>{input.form!.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));});
+  };
+  await submit('{bad');expect(host.querySelector('[role="alert"]')).not.toBeNull();expect(localStorage.getItem('geldapp.ledger.v1')).toBe(raw);
+  const corrected=demoLedger();corrected.transactions[0].note='Corrected recovery copy';
+  await submit(JSON.stringify(corrected));expect(JSON.parse(localStorage.getItem('geldapp.ledger.v1')!)).toEqual(corrected);
+  expect(host.textContent).toContain('Corrected ledger restored.');
+ });
  it.each([false,true])('rejects an oversized note and accepts a later edit (native: %s)',async(isNative)=>{
   const ledger=demoLedger();native.enabled=isNative;native.raw=JSON.stringify(ledger);localStorage.setItem('geldapp.ledger.v1',native.raw);await mount();
   await click(button('REWE'));const note=host.querySelector('textarea')!;const original=note.value;

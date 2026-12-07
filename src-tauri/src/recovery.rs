@@ -117,16 +117,63 @@ fn write_private(destination: &Path, plaintext: &[u8]) -> Result<(), String> {
     };
     let parent = destination.parent().ok_or_else(failure)?;
     let destination_name = c_name(destination.file_name().ok_or_else(failure)?)?;
-    let directory = fs::OpenOptions::new()
+    // Resolve each component from an anchored root descriptor. Ancestors must
+    // be controlled by root, not by the user or another unprivileged account:
+    // otherwise the selected path can be redirected before it is opened.
+    let mut directory = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(parent)
+        .open("/")
         .map_err(|_| failure())?;
+    let components: Vec<_> = parent.components().collect();
+    if !matches!(components.first(), Some(std::path::Component::RootDir)) {
+        return Err(failure());
+    }
+    for component in components.iter().skip(1) {
+        let metadata = directory.metadata().map_err(|_| failure())?;
+        if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 || unsafe { libc::geteuid() } == 0 {
+            return Err(failure());
+        }
+        verify_no_inherited_acl(&directory)?;
+        let std::path::Component::Normal(name) = component else {
+            return Err(failure());
+        };
+        let name = c_name(name)?;
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            return Err(failure());
+        }
+        directory = unsafe { File::from_raw_fd(fd) };
+    }
+    write_private_in_directory(&directory, parent, &destination_name, plaintext)
+}
+
+#[cfg(target_os = "macos")]
+fn write_private_in_directory(
+    directory: &File,
+    parent: &Path,
+    destination_name: &std::ffi::CStr,
+    plaintext: &[u8],
+) -> Result<(), String> {
+    use std::os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::fs::MetadataExt,
+    };
+    let failure = || {
+        "The destination cannot guarantee private recovery staging; choose a private local folder."
+            .to_string()
+    };
     let metadata = directory.metadata().map_err(|_| failure())?;
     if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
         return Err(failure());
     }
-    verify_no_inherited_acl(&directory)?;
+    verify_no_inherited_acl(directory)?;
     let mut mount = std::mem::MaybeUninit::<libc::statfs>::uninit();
     if unsafe { libc::fstatfs(directory.as_raw_fd(), mount.as_mut_ptr()) } != 0 {
         return Err(failure());
@@ -552,12 +599,34 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    fn write_in_test_directory(path: &Path, data: &[u8]) -> Result<(), String> {
+        let parent = path.parent().unwrap();
+        let directory = File::open(parent).map_err(|error| error.to_string())?;
+        write_private_in_directory(
+            &directory,
+            parent,
+            &c_name(path.file_name().unwrap())?,
+            data,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn user_mutable_ancestor_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        assert!(write_private(&nested.join("out.json"), &LEGACY).is_err());
+        assert!(!nested.join("out.json").exists());
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn collision_and_failed_write_never_replace_destination() {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("existing.json");
         fs::write(&output, b"original").unwrap();
-        assert!(write_private(&output, &LEGACY)
+        assert!(write_in_test_directory(&output, &LEGACY)
             .unwrap_err()
             .contains("already exists"));
         assert_eq!(fs::read(&output).unwrap(), b"original");
@@ -571,7 +640,7 @@ mod tests {
         use std::os::unix::fs::{symlink, PermissionsExt};
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("out.json");
-        write_private(&output, &LEGACY).unwrap();
+        write_in_test_directory(&output, &LEGACY).unwrap();
         assert_eq!(fs::read(&output).unwrap(), *LEGACY);
         assert_eq!(
             fs::metadata(&output).unwrap().permissions().mode() & 0o777,
@@ -579,7 +648,7 @@ mod tests {
         );
         fs::remove_file(&output).unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(write_private(&output, &LEGACY).is_err());
+        assert!(write_in_test_directory(&output, &LEGACY).is_err());
         assert!(!output.exists());
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let link = dir.path().join("link");
@@ -599,7 +668,7 @@ mod tests {
         fs::write(&inherited, b"").unwrap();
         assert!(verify_no_inherited_acl(&File::open(&inherited).unwrap()).is_err());
         fs::remove_file(inherited).unwrap();
-        assert!(write_private(&output, &LEGACY).is_err());
+        assert!(write_in_test_directory(&output, &LEGACY).is_err());
         assert!(!output.exists());
     }
 

@@ -694,6 +694,32 @@ impl VaultSession {
         write_vault(directory, &envelope)
     }
 
+    pub fn restore_corrected_at(
+        &self,
+        generation: u32,
+        directory: &Path,
+        data: &str,
+        expected: &str,
+    ) -> Result<(), String> {
+        let _operation = self
+            .operation
+            .lock()
+            .map_err(|_| "Vault is busy".to_string())?;
+        self.check_generation(generation)?;
+        validate_data(data)?;
+        let key = self.key_for_generation(generation)?;
+        let mut envelope = read_vault(directory)?;
+        let current = decrypt_data(&key, &envelope).map_err(|_| {
+            "Vault authentication failed. The encrypted data was not changed.".to_string()
+        })?;
+        if current.as_slice() != expected.as_bytes() {
+            return Err("Vault data changed. Reload and review it before restoring.".into());
+        }
+        encrypt_data(&key, data.as_bytes(), &mut envelope)?;
+        self.check_generation(generation)?;
+        write_vault(directory, &envelope)
+    }
+
     pub fn set_biometric_at(
         &self,
         generation: u32,
@@ -1438,6 +1464,28 @@ mod tests {
     const PASS: &str = "correct horse battery staple";
     const LEDGER: &str =
         r#"{"version":1,"accounts":[],"transactions":[],"budgets":[],"drafts":[]}"#;
+
+    #[test]
+    fn corrected_restore_compares_the_authenticated_current_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let session = VaultSession::new();
+        session.setup(directory.path(), PASS, LEDGER).unwrap();
+        let newer = format!("{LEDGER} ");
+        session.save(directory.path(), &newer).unwrap();
+        let before = fs::read(directory.path().join("vault.enc")).unwrap();
+        assert!(session
+            .restore_corrected_at(session.generation(), directory.path(), LEDGER, LEDGER)
+            .is_err());
+        assert_eq!(
+            fs::read(directory.path().join("vault.enc")).unwrap(),
+            before
+        );
+        assert_eq!(session.load(directory.path()).unwrap().unwrap(), newer);
+        session
+            .restore_corrected_at(session.generation(), directory.path(), LEDGER, &newer)
+            .unwrap();
+        assert_eq!(session.load(directory.path()).unwrap().unwrap(), LEDGER);
+    }
 
     #[test]
     fn idle_and_os_lock_clear_the_key_while_an_operation_is_blocked() {

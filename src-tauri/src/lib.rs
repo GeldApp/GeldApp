@@ -298,6 +298,22 @@ async fn save_ledger(
 }
 
 #[tauri::command]
+async fn restore_corrected_ledger(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, VaultState>,
+    data: String,
+    expected: String,
+    generation: u32,
+) -> Result<(), String> {
+    let data = Zeroizing::new(data);
+    let expected = Zeroizing::new(expected);
+    let directory = data_directory(&app)?;
+    let session = state.0.clone();
+    emit_idle_lock(&app, &session);
+    blocking(move || session.restore_corrected_at(generation, &directory, &data, &expected)).await?
+}
+
+#[tauri::command]
 async fn set_vault_biometric(
     app: tauri::AppHandle,
     state: tauri::State<'_, VaultState>,
@@ -406,6 +422,7 @@ pub fn run() {
         lock_vault,
         load_ledger,
         save_ledger,
+        restore_corrected_ledger,
         set_vault_biometric,
         vault_activity,
         begin_recovery,
@@ -425,6 +442,7 @@ pub fn run() {
         lock_vault,
         load_ledger,
         save_ledger,
+        restore_corrected_ledger,
         set_vault_biometric,
         vault_activity,
         begin_recovery,
