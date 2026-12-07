@@ -578,9 +578,6 @@ impl<S: std::fmt::Debug> Dialog<S> {
             segments, &self.params,
         )?;
 
-        let msg_str = String::from_utf8_lossy(&msg_bytes);
-        let redacted = msg_str.replace(self.pin.as_str(), "***PIN***");
-        info!("[FinTS] Outgoing ({} bytes): {}", msg_bytes.len(), &redacted[..redacted.len().min(500)]);
 
         let request_dialog_id = self.dialog_id.clone();
         self.message_number += 1;
@@ -956,7 +953,7 @@ fn hisal_matches_account(seg: &RawSegment, account: &Account) -> bool {
                 &group.get_str(4), &group.get_str(5), account);
     }
     if first == account.iban() {
-        if !bic_matches(&second, account.bic()) {
+        if !second.is_empty() && !bic_matches(&second, account.bic()) {
             return false;
         }
         let number = group.get_str(2);
@@ -1089,7 +1086,10 @@ fn transaction_touchdown(response: &Response) -> Result<Option<TouchdownPoint>> 
     let mut partial = false;
     for seg in response.segments.iter().filter(|s| s.segment_type() == "HIRMS") {
         for code in ResponseCode::parse_from_segment(seg)? {
-            if seg.segment_reference() == Some(3) && code.code() == "3000" {
+            if code.code() == "3000" {
+                if seg.segment_reference() != Some(3) {
+                    return Err(FinTSError::Parse("Unscoped partial operation status".into()));
+                }
                 partial = true;
             }
             if code.is_touchdown() {
@@ -1107,8 +1107,8 @@ fn transaction_touchdown(response: &Response) -> Result<Option<TouchdownPoint>> 
             }
         }
     }
-    if response.global_codes.iter().any(ResponseCode::is_touchdown) {
-        return Err(FinTSError::Parse("Unscoped continuation status".into()));
+    if response.global_codes.iter().any(|code| code.is_touchdown() || code.code() == "3000") {
+        return Err(FinTSError::Parse("Unscoped partial or continuation status".into()));
     }
     if partial && result.is_none() {
         return Err(FinTSError::Parse("Partial operation has no continuation point".into()));
@@ -1588,11 +1588,22 @@ mod tan_requirement_tests {
             ("HIRMS:4:2:3+3000::Partial'", false),
             ("HIRMS:4:2:3+3000::Partial+3040::More:next'", true),
             ("HIRMS:4:2:3+3000::Partial'HIRMS:5:2:4+3040::More:next'", false),
+            ("HIRMS:4:2+3000::Partial'HIRMS:5:2:3+3040::More:next'", false),
+            ("HIRMS:4:2:4+3000::Partial'HIRMS:5:2:3+3040::More:next'", false),
             ("HIRMS:4:2:3+3040::More:next'HIRMS:5:2:3+3040::More:other'", false),
         ] {
             let response = Response { segments: parser::parse_message(wire.as_bytes()).unwrap(),
                 global_codes: Vec::new(), segment_codes: Vec::new() };
             assert_eq!(transaction_touchdown(&response).is_ok(), allowed, "{wire}");
+        }
+        for wire in [
+            "HIRMG:4:2+0020::OK+3000::Partial'HIKAZ:5:7:3+@3@abc'",
+            "HIRMG:4:2+0020::OK+3000::Partial'HIRMS:5:2:3+3040::More:next'HIKAZ:6:7:3+@3@abc'",
+        ] {
+            let segments = parser::parse_message(wire.as_bytes()).unwrap();
+            let global_codes = ResponseCode::parse_from_segment(&segments[0]).unwrap();
+            let response = Response { segments, global_codes, segment_codes: Vec::new() };
+            assert!(transaction_touchdown(&response).is_err());
         }
     }
 }
@@ -2028,6 +2039,9 @@ mod envelope_tests {
             (7, "::1:1:280:12345678", false),
             (7, "::1::280:87654321", false),
             (7, "DE11123456780000000001:GENODE23X42", true),
+            (7, "DE11123456780000000001", true),
+            (7, "DE11123456780000000001::1::280:12345678", true),
+            (7, "DE11123456780000000001::2::280:12345678", false),
             (7, "DE11123456780000000001:GENODE23X42:1::280:12345678", true),
             (7, "DE11123456780000000001:GENODE23X42:2::280:12345678", false),
             (7, "DE11123456780000000001:OTHERBIC", false),

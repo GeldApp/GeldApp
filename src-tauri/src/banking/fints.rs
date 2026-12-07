@@ -474,6 +474,15 @@ fn parse_booked_transactions(
         {
             return Err(ConnectorError::OtherFailure);
         }
+        let balance_minor_units = |balance: &mt940::Balance| -> Result<i128, ConnectorError> {
+            let amount = i128::from(decimal_minor_units(balance.amount)?);
+            Ok(match balance.debit_credit_indicator {
+                mt940::DebitOrCredit::Debit => -amount,
+                mt940::DebitOrCredit::Credit => amount,
+            })
+        };
+        let mut running_balance = balance_minor_units(&statement.opening_balance)?;
+        let closing_balance = balance_minor_units(&statement.closing_balance)?;
         for mut entry in statement.statement_lines {
             let is_unstructured_999 = unstructured_999
                 .next()
@@ -500,6 +509,9 @@ fn parse_booked_transactions(
             };
             let amount_minor_units =
                 decimal_minor_units(signed_amount).map_err(|_| ConnectorError::OtherFailure)?;
+            running_balance = running_balance
+                .checked_add(i128::from(amount_minor_units))
+                .ok_or(ConnectorError::OtherFailure)?;
             if is_unstructured_999
                 && !matches!(
                     &entry.information_to_account_owner,
@@ -550,6 +562,9 @@ fn parse_booked_transactions(
                 currency: CurrencyCode("EUR".to_owned()),
                 description,
             });
+        }
+        if running_balance != closing_balance {
+            return Err(ConnectorError::OtherFailure);
         }
     }
     if entry_dates.next().is_some() {
@@ -723,10 +738,15 @@ fn mt940_parser_input(text: &str) -> Result<String, ConnectorError> {
         }
         if line.starts_with(':') {
             structured_details = line.strip_prefix(":86:").is_some_and(|field| {
-                field
-                    .as_bytes()
+                let bytes = field.as_bytes();
+                bytes
                     .get(..3)
                     .is_some_and(|code| code != b"999" && code.iter().all(u8::is_ascii_digit))
+                    && bytes.get(3) == Some(&b'?')
+                    && bytes
+                        .get(4..6)
+                        .is_some_and(|tag| tag.iter().all(u8::is_ascii_digit))
+                    && bytes.len() > 6
             });
         }
         if let Some(field) = line.strip_prefix(":61:") {
@@ -1175,7 +1195,7 @@ mod fints_rs_adapter_tests {
 :86:Groceries\r\n\
 :61:0910011001C5,00NMSC12346//BANK-2\r\n\
 :86:Refund\r\n\
-:62F:C091001EUR53895,12\r\n";
+:62F:C091001EUR53905,12\r\n";
 
         let result = parse_booked_transactions(&test_account_id(), mt940).unwrap();
         assert_eq!(result.len(), 2);
@@ -1201,6 +1221,44 @@ mod fints_rs_adapter_tests {
         assert!(parsed[0].description.contains("continued"));
         assert!(validate_mt940_sequence(&statement.replace(":28C:1/1", ":28C:1/2")).is_err());
         assert!(validate_mt940_sequence(&statement.replace(":28C:1/1", ":28C:1")).is_ok());
+    }
+    #[test]
+    fn reconciles_every_statement_before_filtering_dates() {
+        let statement = ":20:REF\r\n:25:12345678/1\r\n:28C:1/1\r\n\
+:60F:D240101EUR10,00\r\n\
+:61:2401010101C15,00NMSCREF//ONE\r\n\
+:61:2401020102RC2,00NMSCREF//TWO\r\n\
+:62F:C240102EUR3,00\r\n";
+        let date = NaiveDate::from_ymd_opt(2024, 1, 2).unwrap();
+        let rows = booked_transactions_in_range(
+            &test_account_id(),
+            statement.as_bytes(),
+            DateRange::new(date, date),
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].amount_minor_units, -200);
+        for invalid in [
+            statement.replace("C15,00", "C14,00"),
+            statement.replace(":62F:C240102EUR3,00", ":62F:D240102EUR3,00"),
+            statement.replace(":62F:C240102EUR3,00", ":62F:C240102USD3,00"),
+            statement.replace(":60F:D240101EUR10,00", ":60F:D240101EUR10,001"),
+            statement.replace(":61:2401010101C15,00NMSCREF//ONE\r\n", ""),
+        ] {
+            assert!(booked_transactions_in_range(
+                &test_account_id(),
+                invalid.as_bytes(),
+                DateRange::new(date, date),
+            )
+            .is_err());
+        }
+        let second = ":20:REF2\r\n:25:12345678/1\r\n:28C:2/1\r\n\
+:60F:C240103EUR3,00\r\n:62F:C240103EUR3,01\r\n";
+        assert!(parse_booked_transactions(
+            &test_account_id(),
+            format!("{statement}{second}").as_bytes(),
+        )
+        .is_err());
     }
 
     #[test]
@@ -1464,6 +1522,19 @@ mod fints_rs_adapter_tests {
         );
         let input = mt940_parser_input(&plain).unwrap();
         assert!(input.contains(":86:plain ?63 text\r\ncontinued\r\n"));
+        for value in [
+            "123plain ?63 text\r\ncontinued",
+            "123 Payment\r\nsecond ?63 text",
+        ] {
+            let plain = text.replace(
+                ":86:051?20first?60sec\r\nond?61third?62fourth?6\r\n3fifth",
+                &format!(":86:{value}"),
+            );
+            let input = mt940_parser_input(&plain).unwrap();
+            assert!(input.contains(&format!(":86:{value}\r\n")));
+            let rows = parse_booked_transactions(&test_account_id(), plain.as_bytes()).unwrap();
+            assert_eq!(rows[0].description, value.replace("\r\n", "\n"));
+        }
         let unstructured = text.replace(
             ":86:051?20first?60sec\r\nond?61third?62fourth?6\r\n3fifth",
             ":86:999?63 first\r\nsecond ?63 text",

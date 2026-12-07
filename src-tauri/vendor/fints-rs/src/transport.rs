@@ -4,7 +4,7 @@
 //! Messages are base64-encoded in the request body, and responses are base64-decoded.
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use tracing::{debug, trace};
+use tracing::debug;
 
 use crate::error::{FinTSError, Result};
 
@@ -38,12 +38,10 @@ impl FinTSConnection {
         let encoded = B64.encode(message_bytes);
 
         debug!(
-            "Sending {} bytes (base64: {} bytes) to {}",
+            "Sending {} bytes (base64: {} bytes)",
             message_bytes.len(),
-            encoded.len(),
-            self.url
+            encoded.len()
         );
-        trace!("Request (raw): {:?}", String::from_utf8_lossy(message_bytes));
 
         // POST with Content-Type: text/plain
         let response = self
@@ -83,7 +81,6 @@ impl FinTSConnection {
         })?;
 
         debug!("Response: {} bytes decoded", decoded.len());
-        trace!("Response (raw decoded): {}", String::from_utf8_lossy(&decoded));
 
         Ok(decoded)
     }
@@ -114,6 +111,22 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     /// Spin up a one-shot HTTP server on an ephemeral port. The handler receives
     /// the raw request body and returns an (HTTP status, response body) pair.
@@ -159,6 +172,28 @@ mod tests {
         let conn = FinTSConnection::new(&url).unwrap();
         let out = conn.send(payload).await.unwrap();
         assert_eq!(out, b"server says hi");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn trace_logging_never_emits_wire_payloads() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let writer = Capture(captured.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let request = b"HNSHA:7:2+1+PIN-SECRET:TAN-SECRET'";
+        let response = b"HIKAZ:4:7+PRIVATE-BANK-DATA'";
+        let url = serve(move |_| (200, B64.encode(response).into_bytes())).await;
+        let conn = FinTSConnection::new(&url).unwrap();
+        assert_eq!(conn.send(request).await.unwrap(), response);
+        let logs = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("Sending"));
+        for secret in ["PIN-SECRET", "TAN-SECRET", "PRIVATE-BANK-DATA"] {
+            assert!(!logs.contains(secret));
+        }
     }
 
     #[tokio::test]
