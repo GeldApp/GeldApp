@@ -14,4 +14,7 @@ describe('strict JSON',()=>{
   for(const text of ['['.repeat(129)+'0'+']'.repeat(129),'{'.repeat(129),'{]',']','{"a":1'])
    expect(()=>parseStrictJson(text)).toThrow();
  });
+ it('rejects long unterminated strings containing escaped quotes',()=>{
+  expect(()=>parseStrictJson('{"a":"'+ '\\"'.repeat(100_000))).toThrow('Unterminated JSON string.');
+ });
 });
