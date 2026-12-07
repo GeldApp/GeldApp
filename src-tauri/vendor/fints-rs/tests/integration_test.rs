@@ -297,12 +297,43 @@ async fn pending_authentication_precedes_malformed_parameters() {
 
 #[tokio::test]
 async fn synchronization_requires_new_system_id_in_response() {
-    for scenario in ["missing_hisyn", "zero_hisyn", "empty_hisyn"] {
+    for scenario in ["missing_hisyn", "zero_hisyn", "empty_hisyn", "duplicate_hisyn", "wrong_hisyn_reference"] {
         let (child, port) = spawn_mock_server_scenario(scenario).expect("mock server");
         let _guard = MockServerGuard(child);
         assert!(matches!(mock_dialog(port).with_system_id(&fints::SystemId::new("old"))
             .sync().await, Err(fints::FinTSError::Parse(_))), "{scenario}");
     }
+}
+
+#[tokio::test]
+async fn initialization_errors_close_the_assigned_dialog() {
+    for (scenario, pending) in [("cleanup_malformed", false), ("pending_3955", true), ("pending_3956", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("closed");
+        let scenario = format!("{scenario}:{}", marker.display());
+        let (child, port) = spawn_mock_server_scenario(&scenario).expect("mock server");
+        let _guard = MockServerGuard(child);
+        let result = mock_dialog(port).init_no_tan().await;
+        if pending {
+            assert!(matches!(result, Err(fints::FinTSError::TanRequired)));
+        } else {
+            assert!(matches!(result, Err(fints::FinTSError::Parse(_))));
+        }
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "HKEND");
+    }
+}
+
+#[tokio::test]
+async fn initial_no_entries_with_booked_data_is_rejected() {
+    let (child, port) = spawn_mock_server_scenario("no_entry_first_with_data").expect("mock server");
+    let _guard = MockServerGuard(child);
+    let (synced, _) = mock_dialog(port).sync().await.unwrap();
+    let (params, id) = synced.end().await.unwrap();
+    let (mut open, _) = mock_dialog(port).with_system_id(&id).with_params(&params).init_no_tan().await.unwrap();
+    let account = Account::new("DE17123456780000000001", "GENODE23X42").unwrap();
+    let date = chrono::NaiveDate::from_ymd_opt(2015, 1, 1).unwrap();
+    assert!(matches!(open.transactions(&account, date, date, None).await, Err(fints::FinTSError::Parse(_))));
+    open.end().await.unwrap();
 }
 
 #[tokio::test]

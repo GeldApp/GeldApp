@@ -264,6 +264,11 @@ impl BankConnector for FinTsConnector {
                 if !operation_is_pin_only(dialog.bank_params(), "HKKAZ") {
                     return Err(ConnectorError::AuthenticationFailure);
                 }
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| ConnectorError::RequestFailure)?;
+                let today = german_date(now.as_secs())?;
+                validate_history_retention(dialog.bank_params(), range.from, today)?;
                 let mut touchdown = None;
                 let mut seen_touchdowns = HashSet::new();
                 let mut booked = Vec::new();
@@ -441,19 +446,24 @@ fn parse_booked_transactions(
     validate_mt940_sequence(&cleaned)?;
     let mut numeric_details = Vec::new();
     let mut in_entry = false;
-    for line in cleaned.lines() {
+    let mut detail_lines = cleaned.lines().peekable();
+    while let Some(line) = detail_lines.next() {
         if line.starts_with(":61:") {
             numeric_details.push(None);
             in_entry = true;
         } else if in_entry {
             if let Some(field) = line.strip_prefix(":86:") {
-                if field
-                    .as_bytes()
-                    .get(..3)
-                    .is_some_and(|code| code.iter().all(u8::is_ascii_digit))
-                {
+                if field.as_bytes().first().is_some_and(u8::is_ascii_digit) {
                     if let Some(last) = numeric_details.last_mut() {
                         *last = field.chars().next();
+                    }
+                } else if field.is_empty()
+                    && detail_lines
+                        .peek()
+                        .is_some_and(|next| next.as_bytes().first().is_some_and(u8::is_ascii_digit))
+                {
+                    if let Some(last) = numeric_details.last_mut() {
+                        *last = Some('\0');
                     }
                 }
             } else if line.starts_with(':') {
@@ -541,7 +551,11 @@ fn parse_booked_transactions(
                 Some(mt940::InformationToAccountOwner::Plain(mut text)) => {
                     if text.starts_with('X') {
                         if let Some(first) = numeric_detail {
-                            text.replace_range(..1, &first.to_string());
+                            if first == '\0' {
+                                text.remove(0);
+                            } else {
+                                text.replace_range(..1, &first.to_string());
+                            }
                         }
                     }
                     description_parts.push(Some(text));
@@ -741,22 +755,22 @@ fn mt940_parser_input(text: &str) -> Result<String, ConnectorError> {
             statement_count += 1;
         }
         if line.starts_with(':') {
-            structured_details = line.strip_prefix(":86:").is_some_and(|field| {
-                let bytes = field.as_bytes();
-                bytes
-                    .get(..3)
-                    .is_some_and(|code| code != b"999" && code.iter().all(u8::is_ascii_digit))
-                    && bytes.get(3) == Some(&b'?')
-                    && bytes
-                        .get(4..6)
-                        .is_some_and(|tag| tag.iter().all(u8::is_ascii_digit))
-            });
-            if structured_details {
-                let mut field = line[4..].to_owned();
+            let mut field = line.strip_prefix(":86:").unwrap_or_default().to_owned();
+            if line.starts_with(":86:") {
                 for continuation in lines.clone().take_while(|next| !next.starts_with(':')) {
                     field.push_str(continuation);
                 }
-                let bytes = field.as_bytes();
+            }
+            let bytes = field.as_bytes();
+            structured_details = line.starts_with(":86:")
+                && bytes
+                    .get(..3)
+                    .is_some_and(|code| code != b"999" && code.iter().all(u8::is_ascii_digit))
+                && bytes.get(3) == Some(&b'?')
+                && bytes
+                    .get(4..6)
+                    .is_some_and(|tag| tag.iter().all(u8::is_ascii_digit));
+            if structured_details {
                 let empty_subfield = bytes.windows(3).enumerate().any(|(i, tag)| {
                     tag[0] == b'?'
                         && tag[1..].iter().all(u8::is_ascii_digit)
@@ -765,9 +779,15 @@ fn mt940_parser_input(text: &str) -> Result<String, ConnectorError> {
                                 next[0] == b'?' && next[1..].iter().all(u8::is_ascii_digit)
                             }))
                 });
-                if empty_subfield {
+                let incomplete_marker = bytes.iter().enumerate().any(|(i, byte)| {
+                    *byte == b'?'
+                        && !bytes
+                            .get(i + 1..i + 3)
+                            .is_some_and(|tag| tag.iter().all(u8::is_ascii_digit))
+                });
+                if empty_subfield || incomplete_marker {
                     parser_input.push_str(":86:X");
-                    parser_input.push_str(&line[5..]);
+                    parser_input.push_str(line.get(5..).unwrap_or_default());
                     parser_input.push_str("\r\n");
                     structured_details = false;
                     continue;
@@ -853,6 +873,65 @@ fn parse_mt940_short_date(bytes: &[u8]) -> Result<NaiveDate, ConnectorError> {
     NaiveDate::parse_from_str(text, "%y%m%d").map_err(|_| ConnectorError::OtherFailure)
 }
 
+fn german_date(unix_seconds: u64) -> Result<NaiveDate, ConnectorError> {
+    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid epoch");
+    let utc = epoch
+        .checked_add_days(chrono::Days::new(unix_seconds / 86_400))
+        .ok_or(ConnectorError::RequestFailure)?;
+    let transition = |month| {
+        let last =
+            NaiveDate::from_ymd_opt(utc.year(), month, 31).expect("March and October have 31 days");
+        31 - last.weekday().num_days_from_sunday()
+    };
+    let hour = unix_seconds % 86_400 / 3600;
+    let summer = match utc.month() {
+        4..=9 => true,
+        3 => utc.day() > transition(3) || (utc.day() == transition(3) && hour >= 1),
+        10 => utc.day() < transition(10) || (utc.day() == transition(10) && hour < 1),
+        _ => false,
+    };
+    let local_seconds = unix_seconds
+        .checked_add(if summer { 7200 } else { 3600 })
+        .ok_or(ConnectorError::RequestFailure)?;
+    epoch
+        .checked_add_days(chrono::Days::new(local_seconds / 86_400))
+        .ok_or(ConnectorError::RequestFailure)
+}
+
+fn validate_history_retention(
+    params: &BankParams,
+    from: NaiveDate,
+    today: NaiveDate,
+) -> Result<(), ConnectorError> {
+    let version = params.supported_version("HIKAZS", 7).max(5);
+    let mut matching = params
+        .bpd_segments
+        .iter()
+        .filter(|s| s.segment_type() == "HIKAZS" && s.segment_version() == version);
+    let segment = matching.next().ok_or(ConnectorError::RequestFailure)?;
+    if matching.next().is_some() {
+        return Err(ConnectorError::RequestFailure);
+    }
+    let group = segment.deg(4);
+    let value = group
+        .get(0)
+        .as_str()
+        .ok_or(ConnectorError::RequestFailure)?;
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ConnectorError::RequestFailure);
+    }
+    let days = value
+        .parse::<u64>()
+        .map_err(|_| ConnectorError::RequestFailure)?;
+    let earliest = today
+        .checked_sub_days(chrono::Days::new(days))
+        .ok_or(ConnectorError::RequestFailure)?;
+    if from < earliest {
+        return Err(ConnectorError::RequestFailure);
+    }
+    Ok(())
+}
+
 fn operation_supports_segment_version(params: &BankParams, segment: &str) -> bool {
     let parameter_segment = match segment {
         "HKSAL" => "HISALS",
@@ -910,6 +989,96 @@ fn map_fints_error(error: FinTSError) -> ConnectorError {
 #[cfg(test)]
 mod fints_rs_adapter_tests {
     use super::*;
+    #[test]
+    fn german_date_respects_winter_and_summer_midnights() {
+        let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+        for (year, month, day, hour, next_day) in [
+            (2024, 1, 1, 22, false),
+            (2024, 1, 1, 23, true),
+            (2024, 7, 1, 21, false),
+            (2024, 7, 1, 22, true),
+        ] {
+            let date = NaiveDate::from_ymd_opt(year, month, day).unwrap();
+            let seconds = (date - epoch).num_days() as u64 * 86_400 + hour * 3600;
+            assert_eq!(
+                german_date(seconds).unwrap(),
+                if next_day {
+                    date.succ_opt().unwrap()
+                } else {
+                    date
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retention_is_enforced_at_the_inclusive_boundary() {
+        let today = NaiveDate::from_ymd_opt(2024, 3, 1).unwrap();
+        let boundary = NaiveDate::from_ymd_opt(2023, 3, 2).unwrap();
+        for scenario in ["short_retention", "missing_retention", "invalid_retention"] {
+            let (connector, _server) = connector_with_scenario("1234", scenario);
+            let (dialog, _) = connector
+                .open_dialog(tokio::time::Instant::now() + Duration::from_secs(10))
+                .await
+                .unwrap();
+            let params = dialog.bank_params();
+            if scenario == "short_retention" {
+                assert!(validate_history_retention(params, boundary, today).is_ok());
+                assert!(
+                    validate_history_retention(params, boundary.pred_opt().unwrap(), today)
+                        .is_err()
+                );
+            } else {
+                assert!(validate_history_retention(params, today, today).is_err());
+            }
+            dialog.end().await.unwrap();
+            let id = test_account_id();
+            connector.accounts.lock().unwrap().insert(
+                id.clone(),
+                CachedAccount {
+                    account: Account::new("DE11123456780000000001", "GENODE23X42").unwrap(),
+                },
+            );
+            let old = NaiveDate::from_ymd_opt(2015, 3, 1).unwrap();
+            assert_eq!(
+                connector
+                    .transaction_history(&id, DateRange::new(old, old))
+                    .await,
+                Err(ConnectorError::RequestFailure)
+            );
+        }
+    }
+
+    #[test]
+    fn structured_first_marker_can_cross_physical_lines() {
+        let base = ":20:REF\r\n:25:12345678/1\r\n:28C:1\r\n\
+:60F:C240101EUR100,00\r\n:61:2401010101D1,00NMSCREF//BANK\r\n\
+:86:FIELD\r\n:62F:C240101EUR99,00\r\n";
+        for field in [
+            "051\r\n?20payment",
+            "051?\r\n20payment",
+            "051?2\r\n0payment",
+            "0\r\n51?20payment",
+            "\r\n051?20payment",
+        ] {
+            let text = base.replace("FIELD", field);
+            let rows = parse_booked_transactions(&test_account_id(), text.as_bytes()).unwrap();
+            assert!(rows[0].description.contains("payment"), "{field}");
+        }
+        for field in [
+            "051?\r\n20payment?31?32Bank",
+            "0\r\n51?20payment?31?32Bank",
+            "\r\n051?20payment?31?32Bank",
+        ] {
+            let rows = parse_booked_transactions(
+                &test_account_id(),
+                base.replace("FIELD", field).as_bytes(),
+            )
+            .unwrap();
+            assert_eq!(rows[0].description, field.replace("\r\n", "\n").trim());
+        }
+    }
+
     struct CountingSubscriber(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
     impl tracing::Subscriber for CountingSubscriber {
@@ -1538,6 +1707,8 @@ mod fints_rs_adapter_tests {
             "051?20payment?31",
             "051?20payment?31?32Bank?63original",
             "051?20payment?63original?31",
+            "051?20payment?3",
+            "051?20payment?x",
         ] {
             let input = statement.replace("051?20payment?31?32Bank", field);
             let rows = parse_booked_transactions(&test_account_id(), input.as_bytes()).unwrap();

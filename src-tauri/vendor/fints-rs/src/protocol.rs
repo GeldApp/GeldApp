@@ -346,8 +346,8 @@ impl BankParams {
         }
     }
 
-    /// Ingest BPD/UPD/HITANS/HIPINS/HISYN from a response.
-    pub fn ingest_response(&mut self, response: &Response, system_id: &mut SystemId) -> Result<()> {
+    /// Ingest BPD/UPD/HITANS/HIPINS from a response.
+    pub fn ingest_response(&mut self, response: &Response, _system_id: &mut SystemId) -> Result<()> {
         let accounts = response.segments.iter()
             .filter(|seg| seg.segment_type() == "HIUPD")
             .map(|seg| {
@@ -402,13 +402,7 @@ impl BankParams {
                         self.accounts_from_upd.push(account);
                     }
                 }
-                "HISYN" => {
-                    let sid = parse_hisyn_system_id(seg);
-                    if !sid.is_empty() {
-                        info!("[FinTS] System ID: {}", sid);
-                        *system_id = SystemId::new(sid);
-                    }
-                }
+                "HISYN" => {}
                 _ => {
                     if stype.starts_with("HI") && stype.len() >= 5 && stype.ends_with('S') {
                         self.bpd_segments.push(seg.clone());
@@ -739,13 +733,16 @@ impl Dialog<New> {
             let _ = self.send_end().await;
             return Err(FinTSError::TanRequired);
         }
-        let assigned = response.find_segment("HISYN")
+        let mut assignments = response.segments.iter().filter(|s| s.segment_type() == "HISYN");
+        let assigned = assignments.next().filter(|s| s.segment_reference() == Some(5))
+            .filter(|s| matches!(s.deg(1).0.as_slice(), [parser::DataElement::Text(_)]))
             .map(parse_hisyn_system_id)
-            .is_some_and(|id| !id.trim().is_empty() && id.trim() != "0");
-        if !assigned {
+            .filter(|id| !id.trim().is_empty() && id.trim() != "0" && id == id.trim());
+        if assigned.is_none() || assignments.next().is_some() {
             let _ = self.send_end().await;
-            return Err(FinTSError::Parse("Synchronization did not assign a system ID".into()));
+            return Err(FinTSError::Parse("Synchronization did not assign a unique system ID".into()));
         }
+        self.system_id = SystemId::new(assigned.expect("assignment validated"));
         if let Err(error) = self.params.ingest_response(&response, &mut self.system_id) {
             let _ = self.send_end().await;
             return Err(error);
@@ -788,7 +785,10 @@ impl Dialog<New> {
             let _ = self.send_end().await;
             return Err(FinTSError::TanRequired);
         }
-        self.params.ingest_response(&response, &mut self.system_id)?;
+        if let Err(error) = self.params.ingest_response(&response, &mut self.system_id) {
+            let _ = self.send_end().await;
+            return Err(error);
+        }
 
         if response.all_codes().any(|code| matches!(code.kind, ResponseCodeKind::AllowedSecurityFunctions(_)))
             && !response.allowed_security_functions().contains(&self.params.selected_security_function)
@@ -853,7 +853,10 @@ impl Dialog<New> {
             let _ = self.send_end().await;
             return Err(FinTSError::TanRequired);
         }
-        self.params.ingest_response(&response, &mut self.system_id)?;
+        if let Err(error) = self.params.ingest_response(&response, &mut self.system_id) {
+            let _ = self.send_end().await;
+            return Err(error);
+        }
         if response.all_codes().any(|code| matches!(code.kind, ResponseCodeKind::AllowedSecurityFunctions(_)))
             && !response.allowed_security_functions().contains(&self.params.selected_security_function)
         {
@@ -1092,6 +1095,9 @@ fn transaction_data(response: &Response, touchdown: Option<&TouchdownPoint>, is_
     } else {
         Mt940ExtractedData { booked: Vec::new(), pending: Vec::new() }
     };
+    if no_entries && data.booked.split(|b| matches!(b, b'\r' | b'\n')).any(|line| line.starts_with(b":61:")) {
+        return Err(FinTSError::Parse("No-entry status contradicts booked data".into()));
+    }
     if data.booked.is_empty() && (!is_first || !no_entries || touchdown.is_some()) {
         return Err(FinTSError::Parse("Empty HIKAZ without final no-entry status".into()));
     }
@@ -1535,7 +1541,7 @@ fn parse_response(
         && !all_segments.iter().any(|seg| seg.segment_type() == "HIRMS"
             && seg.segment_reference().is_some()
             && ResponseCode::parse_from_segment(seg)
-                .is_ok_and(|codes| codes.iter().any(|code| code.kind.is_success() || matches!(code.code(), "3010" | "3040"))))
+                .is_ok_and(|codes| codes.iter().any(|code| code.kind.is_success() || matches!(code.code(), "3010" | "3040" | "3955" | "3956"))))
     {
         return Err(FinTSError::Parse("FinTS response has no conclusive status".into()));
     }
@@ -1563,6 +1569,8 @@ fn validate_warning_status(response: &Response, segment_count: usize, transactio
         && ResponseCode::parse_from_segment(seg)
             .is_ok_and(|codes| codes.iter().any(|code| {
                 (seg.segment_reference() == expected && code.kind.is_success())
+                    || (seg.segment_reference().is_some_and(|reference| reference >= 3 && Some(reference) <= expected)
+                        && matches!(code.code(), "3955" | "3956"))
                     || (transactions && response.global_codes.iter().any(|c| c.code() == "3060")
                         && seg.segment_reference() == Some(3) && matches!(code.code(), "3010" | "3040"))
             })))
@@ -2012,6 +2020,13 @@ mod envelope_tests {
             if let Ok(response) = parsed {
                 assert!(validate_warning_status(&response, 1, false).is_err());
             }
+        }
+        for code in ["3955", "3956"] {
+            let payload = format!("HIRMG:4:2+3060::Warning'HIRMS:5:2:4+{code}::Pending'");
+            let response = parse(&response_with_payload(payload.as_bytes())).unwrap();
+            assert!(validate_warning_status(&response, 2, false).is_ok());
+            assert!(response.needs_tan());
+            assert!(validate_warning_status(&response, 1, false).is_err());
         }
         let warning = parse(&response_with_payload(b"HIRMG:4:2+3076::Warning'HIRMS:5:2:3+3010::No entries'")).unwrap();
         assert!(validate_warning_status(&warning, 1, true).is_err());

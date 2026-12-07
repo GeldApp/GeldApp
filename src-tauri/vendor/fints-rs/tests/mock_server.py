@@ -79,12 +79,18 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                     bpd = (
                         "HIBPA:6:3:4+78+280:12345678+Test Bank+1+1+300+500'"
                         "HIKOM:7:4:4+280:12345678+1+3:http?://{host}?:{port}/'"
-                        "HIKAZS:10:7:4+1+1+1+365:J:N'"
+                        "HIKAZS:10:7:4+1+1+1+99999:J:N'"
                         "HISPAS:31:1:4+1+1+1+J:J:N:sepade?:xsd?:pain.001.003.03.xsd'"
                         "HISALS:19:7:4+1+1+1'"
                         "HITANS:53:7:4+1+1+1+N:N:0:942:2:MTAN2:mobileTAN::mobile TAN:6:1:SMS:3:1:J:1:0:N:0:2:N:J:00:1:1:962:2:HHD1.4:HHD:1.4:Smart-TAN plus manuell:6:1:Challenge:3:1:J:1:0:N:0:2:N:J:00:1:1'"
                         "HIPINS:54:1:4+1+1+1+5:20:6:Benutzer ID::HKSPA:N:HKKAZ:N:HKSAL:N:HKTAN:N'"
                     ).format(host=host, port=server.server_address[1])
+                    if scenario == "short_retention":
+                        bpd = bpd.replace("99999:J:N", "365:J:N")
+                    elif scenario == "missing_retention":
+                        bpd = bpd.replace("99999:J:N", ":J:N")
+                    elif scenario == "invalid_retention":
+                        bpd = bpd.replace("99999:J:N", "invalid:J:N")
                     segments.append(bpd.encode("us-ascii"))
 
                 if hkvvb.group(3) != b"3":
@@ -96,7 +102,7 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                         b"HIUPD:58:6:4+1::280:12345678+DE17123456780000000001+test1++EUR+Fullname++Girokonto++HKSAL:1+HKKAZ:1+HKSPA:1'"
                         b"HIUPD:59:6:4+2::280:12345678+DE87123456780000000002+test1++EUR+Fullname++Tagesgeld++HKSAL:1+HKKAZ:1+HKSPA:1'"
                     )
-                    if scenario in ("malformed_upd", "auth_malformed_upd", "pending_malformed_upd"):
+                    if scenario in ("malformed_upd", "auth_malformed_upd", "pending_malformed_upd") or scenario.startswith("cleanup_malformed:"):
                         segments.append(b"HIUPD:60:6:4+broken'")
                     if scenario == "missing_account_number":
                         segments.append(
@@ -119,6 +125,9 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                 if pin != "3938":
                     responses.append(b"0901::*PIN gultig.")
                 responses.append(b"0020::*Dialoginitialisierung erfolgreich")
+                if scenario.startswith(("pending_3955:", "pending_3956:")):
+                    result[0] = b"HIRMG::2+3060::Warning'"
+                    responses = [hkvvb.group(1), scenario[8:12].encode("ascii") + b"::Pending"]
 
                 result.append(b"HIRMS::2:" + b"+".join(responses) + b"'")
                 result.extend(segments)
@@ -130,7 +139,10 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                     system_id = "0"
                 elif scenario == "empty_hisyn":
                     system_id = ""
-                result.append("HISYN::4:5+{}'".format(system_id).encode("us-ascii"))
+                reference = "4" if scenario == "wrong_hisyn_reference" else "5"
+                result.append("HISYN::4:{}+{}'".format(reference, system_id).encode("us-ascii"))
+                if scenario == "duplicate_hisyn":
+                    result.append(b"HISYN::4:5+0'")
 
             if b"HKSPA:" in message:
                 result.append(
@@ -245,14 +257,14 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
                     result.append("HIRMS::2:{segno}+3076::SCA exemption'".format(segno=segno).encode("ascii"))
 
 
-                if startat + 1 < len(transactions) and scenario != "no_entry_first":
+                if startat + 1 < len(transactions) and scenario not in ("no_entry_first", "no_entry_first_with_data"):
                     point = "::2" if scenario == "empty_first_touchdown" else ":{next}".format(next=startat + 1)
                     result.append(
                         "HIRMS::2:{segno}+3040::Es liegen weitere Informationen vor{point}'".format(
                             segno=segno, point=point
                         ).encode("iso-8859-1")
                     )
-                elif scenario in ("no_entry_first", "no_entry_continuation", "no_entry_continuation_with_data"):
+                elif scenario in ("no_entry_first", "no_entry_first_with_data", "no_entry_continuation", "no_entry_continuation_with_data"):
                     result.append("HIRMS::2:{segno}+3010::No entries'".format(segno=segno).encode("ascii"))
                 else:
                     result.append(
@@ -274,6 +286,9 @@ def make_server(host="127.0.0.1", port=0, scenario=""):
 
             # HKEND - Dialog end
             if b"HKEND:" in message:
+                if ":" in scenario and scenario.startswith(("cleanup_malformed:", "pending_3955:", "pending_3956:")):
+                    with open(scenario.split(":", 1)[1], "w") as marker:
+                        marker.write("HKEND")
                 result.append(b"HIRMS::2+0010::Dialog beendet'")
 
             return b"".join(result)
