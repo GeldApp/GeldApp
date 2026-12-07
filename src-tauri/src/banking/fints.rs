@@ -425,10 +425,15 @@ fn parse_booked_transactions(
         return Err(ConnectorError::OtherFailure);
     }
     let mut cleaned = String::with_capacity(text.len());
+    let mut in_statement = false;
     for line in text.lines() {
-        let content = line.trim();
-        if content.is_empty() || content == "-" || content == "--" {
+        if !in_statement && (line.trim().is_empty() || line.trim() == "-" || line.trim() == "--") {
             continue;
+        }
+        if line.starts_with(":20:") {
+            in_statement = true;
+        } else if line.starts_with(":62F:") || line.starts_with(":62M:") {
+            in_statement = false;
         }
         cleaned.push_str(line);
         cleaned.push_str("\r\n");
@@ -605,6 +610,8 @@ fn validate_mt940_sequence(text: &str) -> Result<(), ConnectorError> {
                 if current != &statement || previous.checked_add(1) != Some(*number) {
                     return Err(ConnectorError::OtherFailure);
                 }
+            } else if page.is_some_and(|(_, number)| number != 1) {
+                return Err(ConnectorError::OtherFailure);
             }
             opened = true;
         } else if line.starts_with(":62F:") || line.starts_with(":62M:") {
@@ -1184,6 +1191,16 @@ mod fints_rs_adapter_tests {
             NaiveDate::from_ymd_opt(2009, 10, 1).unwrap()
         );
         assert_ne!(result[0].id, result[1].id);
+    }
+
+    #[test]
+    fn first_statement_sheet_and_unstructured_continuation_are_preserved() {
+        let statement = ":20:REF\r\n:25:12345678/1\r\n:28C:1/1\r\n:60F:C240101EUR1,00\r\n:61:2401010101C1,00NMSCREF//BANK\r\n:86:Payment\r\n -\r\ncontinued\r\n:62F:C240101EUR2,00\r\n-\r\n";
+        let parsed = parse_booked_transactions(&test_account_id(), statement.as_bytes()).unwrap();
+        assert!(parsed[0].description.contains(" -"));
+        assert!(parsed[0].description.contains("continued"));
+        assert!(validate_mt940_sequence(&statement.replace(":28C:1/1", ":28C:1/2")).is_err());
+        assert!(validate_mt940_sequence(&statement.replace(":28C:1/1", ":28C:1")).is_ok());
     }
 
     #[test]

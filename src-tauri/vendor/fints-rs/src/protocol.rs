@@ -350,7 +350,17 @@ impl BankParams {
     pub fn ingest_response(&mut self, response: &Response, system_id: &mut SystemId) -> Result<()> {
         let accounts = response.segments.iter()
             .filter(|seg| seg.segment_type() == "HIUPD")
-            .map(|seg| parse_hiupd(seg).ok_or_else(|| FinTSError::Parse("Malformed HIUPD account data".into())))
+            .map(|seg| {
+                if seg.segment_version() == 6 && seg.deg_count() > 10
+                    && seg.deg(1).is_empty()
+                    && seg.deg(2).is_empty()
+                    && (10..seg.deg_count()).any(|i| !seg.deg(i).get_str(0).is_empty())
+                {
+                    Ok(None)
+                } else {
+                    parse_hiupd(seg).map(Some).ok_or_else(|| FinTSError::Parse("Malformed HIUPD account data".into()))
+                }
+            })
             .collect::<Result<Vec<_>>>()?;
         let mut accounts = accounts.into_iter();
         let refresh_bpd = response
@@ -388,7 +398,9 @@ impl BankParams {
                 "HIUPA" => self.upd_version = parse_hiupa_version(seg),
                 "HIUPD" => {
                     self.upd_segments.push(seg.clone());
-                    self.accounts_from_upd.push(accounts.next().expect("HIUPD validated"));
+                    if let Some(account) = accounts.next().expect("HIUPD validated") {
+                        self.accounts_from_upd.push(account);
+                    }
                 }
                 "HISYN" => {
                     let sid = parse_hisyn_system_id(seg);
@@ -574,7 +586,7 @@ impl<S: std::fmt::Debug> Dialog<S> {
         self.message_number += 1;
         let response_bytes = self.send_message(&msg_bytes).await?;
         let response = parse_response(&response_bytes, self.message_number - 1, &request_dialog_id)?;
-        validate_warning_status(&response, segments.len())?;
+        validate_warning_status(&response, segments.len(), matches!(segments.first(), Some(Segment::Transactions { .. })))?;
         self.accept_bank_message_number(&response)?;
         Ok(response)
     }
@@ -591,7 +603,7 @@ impl<S: std::fmt::Debug> Dialog<S> {
         self.message_number += 1;
         let response_bytes = self.send_message(&msg_bytes).await?;
         let response = parse_response(&response_bytes, self.message_number - 1, &request_dialog_id)?;
-        validate_warning_status(&response, segments.len())?;
+        validate_warning_status(&response, segments.len(), matches!(segments.first(), Some(Segment::Transactions { .. })))?;
         self.accept_bank_message_number(&response)?;
         Ok(response)
     }
@@ -918,6 +930,11 @@ fn kto_matches_account(number: &str, sub_account: &str, country: &str, blz: &str
         && &bban_number[10 - number.len()..] == number.as_bytes()
 }
 
+fn bic_matches(left: &str, right: &str) -> bool {
+    left == right || (left.len() == 8 && right.len() == 11 && right.ends_with("XXX") && left == &right[..8])
+        || (right.len() == 8 && left.len() == 11 && left.ends_with("XXX") && right == &left[..8])
+}
+
 fn hisal_matches_account(seg: &RawSegment, account: &Account) -> bool {
     let group = seg.deg(1);
     if group.0.iter().any(|element| matches!(element, parser::DataElement::Binary(_))) {
@@ -934,12 +951,12 @@ fn hisal_matches_account(seg: &RawSegment, account: &Account) -> bool {
         return false;
     }
     if first.is_empty() {
-        return (second.is_empty() || second == account.bic())
+        return (second.is_empty() || bic_matches(&second, account.bic()))
             && kto_matches_account(&group.get_str(2), &group.get_str(3),
                 &group.get_str(4), &group.get_str(5), account);
     }
     if first == account.iban() {
-        if second != account.bic() {
+        if !bic_matches(&second, account.bic()) {
             return false;
         }
         let number = group.get_str(2);
@@ -1069,8 +1086,12 @@ fn transaction_data(response: &Response, touchdown: Option<&TouchdownPoint>) -> 
 
 fn transaction_touchdown(response: &Response) -> Result<Option<TouchdownPoint>> {
     let mut result = None;
+    let mut partial = false;
     for seg in response.segments.iter().filter(|s| s.segment_type() == "HIRMS") {
         for code in ResponseCode::parse_from_segment(seg)? {
+            if seg.segment_reference() == Some(3) && code.code() == "3000" {
+                partial = true;
+            }
             if code.is_touchdown() {
                 if seg.segment_reference() != Some(3) || result.is_some() {
                     return Err(FinTSError::Parse("Ambiguous continuation status".into()));
@@ -1088,6 +1109,9 @@ fn transaction_touchdown(response: &Response) -> Result<Option<TouchdownPoint>> 
     }
     if response.global_codes.iter().any(ResponseCode::is_touchdown) {
         return Err(FinTSError::Parse("Unscoped continuation status".into()));
+    }
+    if partial && result.is_none() {
+        return Err(FinTSError::Parse("Partial operation has no continuation point".into()));
     }
     Ok(result)
 }
@@ -1458,7 +1482,7 @@ fn parse_response(
         && !all_segments.iter().any(|seg| seg.segment_type() == "HIRMS"
             && seg.segment_reference().is_some()
             && ResponseCode::parse_from_segment(seg)
-                .is_ok_and(|codes| codes.iter().any(|code| code.kind.is_success())))
+                .is_ok_and(|codes| codes.iter().any(|code| code.kind.is_success() || matches!(code.code(), "3010" | "3040"))))
     {
         return Err(FinTSError::Parse("FinTS response has no conclusive status".into()));
     }
@@ -1476,15 +1500,19 @@ fn parse_response(
 
 // A warning-only HIRMG is conclusive only when the requested operation itself
 // has a successful segment response. Business segments start at number 3.
-fn validate_warning_status(response: &Response, segment_count: usize) -> Result<()> {
+fn validate_warning_status(response: &Response, segment_count: usize, transactions: bool) -> Result<()> {
     if response.global_codes.iter().any(|code| code.kind.is_success() || code.kind.is_error()) {
         return Ok(());
     }
     let expected = u16::try_from(segment_count).ok().and_then(|n| n.checked_add(2));
     if response.segments.iter().any(|seg| seg.segment_type() == "HIRMS"
-        && seg.segment_reference() == expected
+        && (seg.segment_reference() == expected || (transactions && seg.segment_reference() == Some(3)))
         && ResponseCode::parse_from_segment(seg)
-            .is_ok_and(|codes| codes.iter().any(|code| code.kind.is_success())))
+            .is_ok_and(|codes| codes.iter().any(|code| {
+                (seg.segment_reference() == expected && code.kind.is_success())
+                    || (transactions && response.global_codes.iter().any(|c| c.code() == "3060")
+                        && seg.segment_reference() == Some(3) && matches!(code.code(), "3010" | "3040"))
+            })))
     {
         Ok(())
     } else {
@@ -1557,6 +1585,9 @@ mod tan_requirement_tests {
             ("HIRMS:4:2:3+3040::More:next'", true),
             ("HIRMS:4:2:4+3040::More:next'", false),
             ("HIRMS:4:2:3+3040::More'", false),
+            ("HIRMS:4:2:3+3000::Partial'", false),
+            ("HIRMS:4:2:3+3000::Partial+3040::More:next'", true),
+            ("HIRMS:4:2:3+3000::Partial'HIRMS:5:2:4+3040::More:next'", false),
             ("HIRMS:4:2:3+3040::More:next'HIRMS:5:2:3+3040::More:other'", false),
         ] {
             let response = Response { segments: parser::parse_message(wire.as_bytes()).unwrap(),
@@ -1577,6 +1608,22 @@ mod parameter_refresh_tests {
             segment_codes: Vec::new(),
         }
     }
+    #[test]
+    fn service_only_upd_does_not_hide_malformed_accounts() {
+        let valid = response_from_segments(b"HIUPD:1:6+++user+++++++HKABC:1'HIUPD:2:6+1::280:12345678+DE17123456780000000001+user++EUR+Owner'");
+        let mut params = BankParams::new();
+        params.ingest_response(&valid, &mut SystemId::unassigned()).unwrap();
+        assert_eq!(params.accounts_from_upd.len(), 1);
+        assert_eq!(params.upd_segments.len(), 2);
+        for wire in [
+            &b"HIUPD:1:6+++user'"[..],
+            &b"HIUPD:1:6+1::280:12345678++user+++++++HKABC:1'"[..],
+            &b"HIUPD:1:6+++user+++++++@5@HKABC:1'"[..],
+        ] {
+            assert!(BankParams::new().ingest_response(&response_from_segments(wire), &mut SystemId::unassigned()).is_err());
+        }
+    }
+
 
     #[test]
     fn refreshed_bpd_replaces_old_capabilities_and_tan_rules() {
@@ -1880,14 +1927,25 @@ mod envelope_tests {
     fn warning_only_global_status_requires_matching_operation_success() {
         let valid = b"HIRMG:4:2+3060::Warning'HIRMS:5:2:5+0020::Executed'HISYN:6:4:5+system'";
         let response = parse(&response_with_payload(valid)).unwrap();
-        assert!(validate_warning_status(&response, 3).is_ok());
-        assert!(validate_warning_status(&response, 1).is_err());
-        for payload in [
-            &b"HIRMG:4:2+3060::Warning'HIRMS:5:2+0020::Unscoped'"[..],
-            &b"HIRMG:4:2+3060::Warning'HIRMS:5:2:5+3010::Warning'"[..],
+        assert!(validate_warning_status(&response, 3, false).is_ok());
+        assert!(validate_warning_status(&response, 1, false).is_err());
+        assert!(parse(&response_with_payload(b"HIRMG:4:2+3060::Warning'HIRMS:5:2+0020::Unscoped'")).is_err());
+        for (reference, code, accepted) in [
+            (3, "3010::No entries", true),
+            (3, "3040::More:next", true),
+            (4, "3010::No entries", false),
+            (3, "3076::Warning", false),
         ] {
-            assert!(parse(&response_with_payload(payload)).is_err());
+            let payload = format!("HIRMG:4:2+3060::Warning'HIRMS:5:2:{reference}+{code}'");
+            let parsed = parse(&response_with_payload(payload.as_bytes()));
+            let allowed = parsed.as_ref().is_ok_and(|r| validate_warning_status(r, 1, true).is_ok());
+            assert_eq!(allowed, accepted, "{payload}");
+            if let Ok(response) = parsed {
+                assert!(validate_warning_status(&response, 1, false).is_err());
+            }
         }
+        let warning = parse(&response_with_payload(b"HIRMG:4:2+3076::Warning'HIRMS:5:2:3+3010::No entries'")).unwrap();
+        assert!(validate_warning_status(&warning, 1, true).is_err());
         let fatal = parse(&response_with_payload(b"HIRMG:4:2+3060::Warning+9910::PIN'HIRMS:5:2:5+0020::OK'")).unwrap();
         assert!(matches!(fatal.check_errors(), Err(FinTSError::PinWrong)));
         let tan = parse(&response_with_payload(b"HIRMG:4:2+3060::Warning'HIRMS:5:2:5+0020::OK+0030::TAN'")).unwrap();
@@ -1938,6 +1996,18 @@ mod envelope_tests {
             segment_codes: vec![ResponseCode::new("9040", "Authentication missing")],
         };
         assert!(matches!(response.check_errors(), Err(FinTSError::Auth(message)) if message == "Authentication missing"));
+    }
+
+    #[test]
+    fn bic_primary_office_equivalence_preserves_branch_identity() {
+        let account = Account::new("DE11123456780000000001", "GENODE23XXX").unwrap();
+        for (bic, expected) in [("GENODE23", true), ("GENODE23XXX", true), ("GENODE23ABC", false), ("OTHERBIC", false)] {
+            let wire = format!("HISAL:1:7+DE11123456780000000001:{bic}+name+EUR+C:1:EUR:20260315'");
+            let seg = parser::parse_message(wire.as_bytes()).unwrap().remove(0);
+            assert_eq!(hisal_matches_account(&seg, &account), expected);
+        }
+        assert!(bic_matches("GENODE23XXX", "GENODE23"));
+        assert!(!bic_matches("GENODE23ABC", "GENODE23"));
     }
 
     #[test]
