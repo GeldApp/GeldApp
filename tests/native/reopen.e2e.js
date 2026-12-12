@@ -15,7 +15,7 @@ async function nativeInvoke(command, args = {}) {
 
 describe('native vault restart', () => {
   it('rejects a wrong passphrase, then reopens the saved ledger', async () => {
-    await browser.waitUntil(async () => (await $('h1').getText()).includes('Welcome back.'), {
+    await browser.waitUntil(async () => (await $('h1').getText()).includes('Unlock your vault'), {
       timeout: 30_000,
       timeoutMsg: 'The persisted test vault did not survive app restart.',
     });
@@ -26,12 +26,12 @@ describe('native vault restart', () => {
     const error = await $('p[role="alert"]');
     await error.waitForDisplayed({ timeout: 30_000 });
     assert.match(await error.getText(), /Could not unlock vault|authentication failed/i);
-    assert.ok((await $('h1').getText()).includes('Welcome back.'), 'wrong passphrase must keep the app locked');
+    assert.ok((await $('h1').getText()).includes('Unlock your vault'), 'wrong passphrase must keep the app locked');
 
     field = await $('input[type="password"]');
     await field.setValue(passphrase);
     await $('button*=Unlock vault').click();
-    await browser.waitUntil(async () => (await $('h1').getText()).includes('A little more clarity.'), {
+    await browser.waitUntil(async () => (await $('h1').getText()).includes('Overview'), {
       timeout: 60_000,
       timeoutMsg: 'The correct passphrase did not reopen the encrypted ledger.',
     });
@@ -41,7 +41,7 @@ describe('native vault restart', () => {
     await $('button=Done').click();
     const beforeLifecycle = await nativeInvoke('vault_status');
     await nativeInvoke('e2e_os_event', { reason: 'idle', active: false, emitEvent: false });
-    await browser.waitUntil(async () => (await $('h1').getText()).includes('Welcome back.'), {
+    await browser.waitUntil(async () => (await $('h1').getText()).includes('Unlock your vault'), {
       timeout: 30_000,
       timeoutMsg: 'Native session polling did not clear the workspace after its idle event was dropped.',
     });
@@ -76,7 +76,7 @@ describe('native vault restart', () => {
 
     await $('input[type="password"]').setValue(passphrase);
     await $('button*=Unlock vault').click();
-    await browser.waitUntil(async () => (await $('h1').getText()).includes('A little more clarity.'), {
+    await browser.waitUntil(async () => (await $('h1').getText()).includes('Overview'), {
       timeout: 60_000,
       timeoutMsg: 'Passphrase unlock did not restore the saved ledger after lifecycle lock.',
     });
@@ -86,7 +86,7 @@ describe('native vault restart', () => {
 
     await $('button*=Settings').click();
     await $('button*=Lock vault').click();
-    await browser.waitUntil(async () => (await $('h1').getText()).includes('Welcome back.'), {
+    await browser.waitUntil(async () => (await $('h1').getText()).includes('Unlock your vault'), {
       timeout: 30_000,
       timeoutMsg: 'The app did not lock after its reopened save.',
     });

@@ -14,7 +14,7 @@ describe('native vault recovery', () => {
     const originalPrevious = fs.readFileSync(previousPath);
     assert.equal(corruptedCurrent.toString(), 'synthetic deliberate corruption');
 
-    await browser.waitUntil(async () => (await $('h1').getText()).includes('Welcome back.'), {
+    await browser.waitUntil(async () => (await $('h1').getText()).includes('Unlock your vault'), {
       timeout: 30_000,
       timeoutMsg: 'The app did not offer passphrase recovery after detecting the damaged current snapshot.',
     });
@@ -27,14 +27,14 @@ describe('native vault recovery', () => {
     const error = await $('p[role="alert"]');
     await error.waitForDisplayed({ timeout: 30_000 });
     assert.match(await error.getText(), /Could not recover previous vault/i);
-    assert.ok((await $('h1').getText()).includes('Welcome back.'), 'failed recovery must remain locked');
+    assert.ok((await $('h1').getText()).includes('Unlock your vault'), 'failed recovery must remain locked');
     assert.deepEqual(fs.readFileSync(currentPath), corruptedCurrent, 'failed recovery must preserve the damaged current file');
     assert.deepEqual(fs.readFileSync(previousPath), originalPrevious, 'failed recovery must preserve the previous snapshot');
 
     passphraseField = await $('input[type="password"]');
     await passphraseField.setValue(passphrase);
     await recovery.$('button*=Recover previous snapshot').click();
-    await browser.waitUntil(async () => (await $('h1').getText()).includes('A little more clarity.'), {
+    await browser.waitUntil(async () => (await $('h1').getText()).includes('Overview'), {
       timeout: 60_000,
       timeoutMsg: 'The correct passphrase did not restore the previous encrypted snapshot.',
     });

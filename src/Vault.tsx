@@ -46,9 +46,8 @@ export function VaultGate({status,onUnlocked,isGenerationCurrent,reconcileStatus
  }
  const initial=!status.vault_exists;
  return <main className="vault-screen"><section className="vault-card">
-  <span className="settings-icon mint"><LockKeyhole/></span>
-  <p className="eyebrow">GELDAPP · PRIVATE BY DESIGN</p>
-  <h1>{initial?(status.legacy_files.length?'Protect your saved data.':'Create your private vault.'):'Welcome back.'}</h1>
+  <img className="vault-brand" src="/geldapp-mark.svg" alt="GeldApp"/>
+  <h1>{initial?(status.legacy_files.length?'Protect saved data':'Create your vault'):'Unlock your vault'}</h1>
   <p>{initial?(status.legacy_files.length?'Choose one existing ledger snapshot to encrypt. The original files stay in place until you review them.':'Your ledger will be encrypted on this device. Keep your passphrase safe; it is the recovery key.'):'Unlock your encrypted ledger with your passphrase.'}</p>
   {lockNotice&&<div className="notice" role="status"><LockKeyhole size={17}/><span>{lockNotice}</span></div>}
   {status.legacy_files.length>0&&!status.vault_exists&&<div className="vault-migration"><strong>Plaintext snapshots found</strong><label className="field"><span>Choose the version to migrate</span><select value={source} onChange={e=>setSource(e.target.value)}>{status.legacy_files.map(name=><option key={name}>{name}</option>)}</select></label><small>{status.legacy_files.join(' · ')} stay as plaintext until you verify the vault and remove them yourself.</small></div>}
