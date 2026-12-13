@@ -1,0 +1,6 @@
+# cross-spawn dependency review
+
+- Reviewed substantive SHA: `4a6db32b2cba2b17a7258b1e62701c495e5af977` ([PR #75](https://github.com/GeldApp/GeldApp/pull/75)). Independent gpt-6.1-terra verdict: **APPROVED**, with no P0, P1 or P2 findings.
+- The lockfile-only update moves cross-spawn from 7.0.6 to 7.1.2, addressing [GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m), [GHSA-m6qr-m48x-3xhh](https://github.com/advisories/GHSA-m6qr-m48x-3xhh), and [GHSA-w3gc-668g-rf8f](https://github.com/advisories/GHSA-w3gc-668g-rf8f). No follow-up fixes were required in the reviewed change.
+- Local `npm ci`, `npm ls`, high-severity audit, build and test passed; 23 moderate audit findings remain. The [hosted PR checks](https://github.com/GeldApp/GeldApp/pull/75/checks) passed for Frontend, Native macOS and Windows, CodeQL analyses and aggregate, and commit and title checks.
+- A synthetic native E2E second-instance crash was separately observed on a different dependency upgrade branch. The existing E2E assertion can accept a signal, so green hosted checks do not establish crash-free behavior or biometric validation. Windows smoke coverage is limited to the hosted runner; physical biometrics were not tested.
