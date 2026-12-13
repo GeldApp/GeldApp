@@ -21,6 +21,7 @@ html, body { color: var(--brand-ink); background: var(--brand-paper); }
 .sidebar-section-title { letter-spacing: .03em; font-size: 10px; }
 .sidebar-bottom { padding-bottom: 24px; }
 .topbar { background: #f9fafb; }
+.sample-banner { padding: 12px 32px; background: #f5eddb; border-bottom: 1px solid #dfcfac; color: #59451f; font-size: 13px; }
 h1, h2, .stat-value, .total-balance, .account-card-value { font-variant-numeric: lining-nums tabular-nums; }
 h1 { color: #172536; letter-spacing: -1px; }
 .page-heading { margin-bottom: 27px; }
