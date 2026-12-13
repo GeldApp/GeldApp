@@ -25,20 +25,22 @@ describe('sample data detection',()=>{
  it('does not warn from IDs or individual common details alone',()=>{
   const ledger=demoLedger();
   ledger.accounts=ledger.accounts.map(account=>({...account,name:'My account'}));
-  ledger.transactions=ledger.transactions.map(transaction=>({...transaction,note:'My own transaction'}));
+  ledger.transactions=ledger.transactions.map(transaction=>({...transaction,merchant:'My own merchant'}));
   expect(mayContainSampleData(ledger)).toBe(false);
   expect(mayContainSampleData({...ledger,accounts:[],transactions:[],budgets:[],drafts:[]})).toBe(false);
  });
- it('shows a truthful warning after CSV import and a ledger reload',()=>{
+ it('shows a cautious warning after CSV import, note edit and ledger reload',()=>{
   const sample=demoLedger();
   const replacement={...sample,accounts:[{...sample.accounts[0],id:'own',name:'My account'}],transactions:[],budgets:[],drafts:[]};
   const csv=exportCsv([sample.transactions[0]]);
   const imported=importTransactions(replacement,parseCsv(csv,'own')).ledger;
   expect(imported.transactions[0].id).not.toBe(sample.transactions[0].id);
+  imported.transactions[0].note='Changed after import';
+  imported.transactions[0].category='Other';
   const reloaded=validateLedger(JSON.parse(JSON.stringify(imported)));
   const notice=renderToStaticMarkup(createElement(SampleDataNotice,{ledger:reloaded}));
   expect(notice).toContain('This workspace contains details matching the GeldApp sample ledger.');
-  expect(notice).toContain('Check balances and records before relying on them.');
+  expect(notice).toContain('Real records can match too; check balances and transactions before relying on them.');
   expect(renderToStaticMarkup(createElement(SampleDataNotice,{ledger:replacement}))).toBe('');
  });
  it('describes matches rather than claiming their origin',()=>{

@@ -14,15 +14,14 @@ export function demoLedger(): Ledger {
   return {version:1,accounts:[{id:'n26',name:'Everyday',bank:'N26',iban:'DE89 3704 0044 0532 0130 00',balance:428650,color:'mint',kind:'Current account'},{id:'ing',name:'Rainy day',bank:'ING',iban:'DE44 5001 0517 5407 3249 31',balance:1250000,color:'peach',kind:'Savings'},{id:'cash',name:'Pocket money',bank:'Cash',iban:'',balance:8500,color:'lilac',kind:'Cash'}],transactions,budgets:[{id:'b1',category:'Groceries',limit:40000},{id:'b2',category:'Food & drink',limit:20000},{id:'b3',category:'Shopping',limit:15000},{id:'b4',category:'Transport',limit:10000}],drafts:[]};
 }
 
-// CSV does not preserve provenance or IDs. Match sample details without claiming
-// that matching records are necessarily samples.
+// CSV does not preserve provenance or IDs. Merchant and amount can match a
+// real transaction, and modified sample details can stop matching altogether.
 export function mayContainSampleData(ledger: Ledger): boolean {
   const sample = demoLedger();
   return ledger.accounts.some(account => sample.accounts.some(example =>
     account.id === example.id && account.name === example.name &&
     account.bank === example.bank && account.iban === example.iban
   )) || ledger.transactions.some(transaction => sample.transactions.some(example =>
-    transaction.merchant === example.merchant && transaction.amount === example.amount &&
-    transaction.note === example.note
+    transaction.merchant === example.merchant && transaction.amount === example.amount
   ));
 }
