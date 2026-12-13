@@ -50,8 +50,17 @@ h1 { color: #172536; letter-spacing: -1px; }
 .income-point { width: 14px; height: 14px; border: 2px solid #203650; border-radius: 50%; background: white; }
 .expense-point { width: 7px; height: 7px; border-radius: 1px; background: #ad7e28; }
 .chart-months { position: absolute; bottom: 0; width: 100%; display: flex; }
-.chart-months span { flex: 1; text-align: center; font-size: 10px; color: #5d6876; }
-.chart-months .current { color: #172536; font-weight: 700; }
+.chart-months > span, .chart-months > button { flex: 1; min-width: 0; text-align: center; font-size: 10px; color: #5d6876; }
+.chart-months > button { position: relative; cursor: pointer; }
+.chart-months > .current { color: #172536; font-weight: 700; }
+.chart-tooltip { display: none; position: absolute; z-index: 3; bottom: calc(100% + 9px); left: 50%; transform: translateX(-50%); width: 150px; padding: 10px; background: #172536; color: white; border-radius: 3px; text-align: left; font-size: 11px; font-weight: 400; box-shadow: 0 3px 12px rgb(23 37 54 / 20%); pointer-events: none; }
+.chart-months button .chart-tooltip { color: white; }
+.chart-tooltip strong, .chart-tooltip span { display: block; }
+.chart-tooltip span { margin-top: 5px; }
+.chart-tooltip b { float: right; font-weight: 600; }
+.chart-months button:hover .chart-tooltip, .chart-months button:focus-visible .chart-tooltip, .chart-months button.active .chart-tooltip { display: block; }
+.chart-months button:first-child .chart-tooltip { left: 0; transform: none; }
+.chart-months button:last-child .chart-tooltip { left: auto; right: 0; transform: none; }
 .progress > span, .progress.peach > span, .progress.lilac > span, .progress.blue > span { background: #ad7e28; }
 .accounts-panel { background: white; }
 .account-card { background: white; border: 1px solid var(--brand-line); border-radius: 3px; box-shadow: none; }
