@@ -37,10 +37,21 @@ h1 { color: #172536; letter-spacing: -1px; }
 .panel, .accounts-panel { border-color: var(--brand-line); border-radius: 3px; box-shadow: none; }
 .overview-middle, .overview-bottom { gap: 28px; margin-bottom: 28px; }
 .section-heading h2, .panel h2, .settings-card h2 { color: #172536; }
-.income-bar, .income-key { background: #516c87; }
-.expense-bar, .expense-key { background: #c69b4c; }
-.current .income-bar { background: #203650; }
-.current .expense-bar { background: #ad7e28; }
+.chart-legend { font-size: 11px; }
+.chart-legend i.income-key { width: 10px; height: 10px; border: 2px solid #203650; border-radius: 50%; background: white; }
+.chart-legend i.expense-key { width: 8px; height: 8px; border-radius: 1px; background: #ad7e28; }
+.chart-y { font-size: 10px; }
+.chart-grid, .chart-lines { position: absolute; inset: 5px 0 31px; }
+.chart-lines svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.chart-lines polyline { fill: none; stroke-width: 2; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+.income-line { stroke: #203650; }
+.expense-line { stroke: #ad7e28; stroke-dasharray: 5 3; }
+.income-point, .expense-point { position: absolute; transform: translate(-50%, -50%); }
+.income-point { width: 14px; height: 14px; border: 2px solid #203650; border-radius: 50%; background: white; }
+.expense-point { width: 7px; height: 7px; border-radius: 1px; background: #ad7e28; }
+.chart-months { position: absolute; bottom: 0; width: 100%; display: flex; }
+.chart-months span { flex: 1; text-align: center; font-size: 10px; color: #5d6876; }
+.chart-months .current { color: #172536; font-weight: 700; }
 .progress > span, .progress.peach > span, .progress.lilac > span, .progress.blue > span { background: #ad7e28; }
 .accounts-panel { background: white; }
 .account-card { background: white; border: 1px solid var(--brand-line); border-radius: 3px; box-shadow: none; }
