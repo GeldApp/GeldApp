@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type SetStateAction } from 'react';
 import { ArrowDownLeft, ArrowUpRight, ArrowRight, ArrowLeftRight, Plus, LayoutDashboard, Wallet, ChartNoAxesCombined, Settings, Search, ChevronDown, ChevronRight, Check, X, Download, Upload, ShieldCheck, SlidersHorizontal, Ellipsis, Coffee, ShoppingBag, ShoppingBasket, TrainFront, House, Heart, Music2, CircleHelp, Landmark, Sparkles, Eye, EyeOff, LockKeyhole, FileText, CheckCheck } from 'lucide-react';
 import { categories, money, parseMoney, parseCsv, importTransactions, exportCsv, validIban, today, type Ledger, type Transaction, type Category, type Account } from './domain';
-import { demoLedger } from './demo';
+import { demoLedger, mayContainSampleData } from './demo';
 import { getVaultStatus, getVaultSessionSnapshot, loadLedger, saveLedger, download, encryptBackup, decryptBackup, lockVault, setVaultBiometric, vaultActivity, type VaultStatus } from './storage';
 import { VaultGate } from './Vault';
 import { defaultDataProtectionGroupDeclared } from './biometric-status';
@@ -19,7 +19,6 @@ function Field({label,children}:{label:string;children:ReactNode}) { return <lab
 export default function App() {
  const [appVersion,setAppVersion]=useState(packageMetadata.version);
  const [ledger,setLedgerState]=useState<Ledger|null>(null); const [loadError,setLoadError]=useState(''); const [vaultStatus,setVaultStatusState]=useState<VaultStatus|null>(null); const [page,setPage]=useState<Page>('Overview');
- const [startedWithSample,setStartedWithSample]=useState(false);
  const [modal,setModal]=useState<Modal>(null); const [error,setError]=useState(''); const [busy,setBusy]=useState(false); const [locking,setLocking]=useState(false); const [toast,setToast]=useState('');
  const [query,setQuery]=useState(''); const [accountFilter,setAccountFilter]=useState('all'); const [categoryFilter,setCategoryFilter]=useState('all');
  const [month,setMonth]=useState(today().slice(0,7)); const [chartRange,setChartRange]=useState('6 months'); const [hidden,setHidden]=useState(false); const [selected,setSelected]=useState<Transaction|null>(null); const [suspendedUi,setSuspendedUi]=useState(false);
@@ -118,7 +117,7 @@ export default function App() {
  },[]);
  useEffect(()=>{const fn=(e:KeyboardEvent)=>{if(e.key==='Escape'){setModal(null);setSelected(null);} if((e.metaKey||e.ctrlKey)&&e.key==='k'){e.preventDefault();document.getElementById('search')?.focus();}};document.addEventListener('keydown',fn);return()=>document.removeEventListener('keydown',fn);},[]);
  useEffect(()=>{ if(!modal&&!selected)return; const prior=document.activeElement as HTMLElement|null; const dialog=document.querySelector<HTMLElement>('[role="dialog"]'); const selectors='button, input, select, textarea, [tabindex="0"]'; const focusable=()=>Array.from(dialog?.querySelectorAll<HTMLElement>(selectors)||[]).filter(el=>!el.hasAttribute('disabled')); focusable()[0]?.focus(); const trap=(e:KeyboardEvent)=>{if(e.key!=='Tab')return;const els=focusable(); const first=els[0],last=els.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last?.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first?.focus();}};document.addEventListener('keydown',trap);return()=>{document.removeEventListener('keydown',trap);prior?.focus();}; },[modal,selected]);
- function clearUnlockedWorkspace() { setSelected(null);setModal(null);setError('');setBusy(false);setLocking(false);setQuery('');setAccountFilter('all');setCategoryFilter('all');setHidden(false);setLedger(null);setStartedWithSample(false);setToast('');setSaved(false);setSaveError('');setLoadError('');if(fileRef.current)fileRef.current.value=''; }
+ function clearUnlockedWorkspace() { setSelected(null);setModal(null);setError('');setBusy(false);setLocking(false);setQuery('');setAccountFilter('all');setCategoryFilter('all');setHidden(false);setLedger(null);setToast('');setSaved(false);setSaveError('');setLoadError('');if(fileRef.current)fileRef.current.value=''; }
  clearUnlockedWorkspaceRef.current=clearUnlockedWorkspace;
  function applyStatus(status:VaultStatus) {
   if(!status.browser_preview){
@@ -148,7 +147,7 @@ export default function App() {
     if(!status.browser_preview&&!ticket)return;
     setLoadError('');
     try {
-     await applyIfCurrent(loadLedger(ticket?.generation??status.generation),()=>status.browser_preview||sessionRef.current.isCurrent(ticket),(data)=>{skipNextSave.current=Boolean(data);setStartedWithSample(!data);setLedger(data||demoLedger());});
+     await applyIfCurrent(loadLedger(ticket?.generation??status.generation),()=>status.browser_preview||sessionRef.current.isCurrent(ticket),(data)=>{skipNextSave.current=Boolean(data);setLedger(data||demoLedger());});
     } catch(e) { if(status.browser_preview||sessionRef.current.isCurrent(ticket))setLoadError(String(e)); }
    }
   }
@@ -233,7 +232,7 @@ export default function App() {
    raw=await file.text();if(!work.current())return;
    if(modal==='restore'){
     password=String(f.get('password'));f.delete('password');const restored=await decryptBackup(raw,password);raw='';password='';if(!work.current())return;
-    setLedger(restored);setStartedWithSample(false);notify('Backup restored.');
+    setLedger(restored);notify('Backup restored.');
    }else{
     const result=importTransactions(snapshot,parseCsv(raw,String(f.get('account'))));if(!work.current())return;
     raw='';
@@ -251,7 +250,7 @@ export default function App() {
   <aside className="sidebar" inert={Boolean(modal||selected)}><a className="brand" href="#" onClick={e=>{e.preventDefault();navigate('Overview');}}><img className="brand-symbol" src="/geldapp-mark.svg" alt=""/>GeldApp<span className="brand-period">.</span></a><nav aria-label="Main navigation">{([{name:'Overview',icon:LayoutDashboard},{name:'Transactions',icon:ArrowLeftRight},{name:'Accounts',icon:Wallet},{name:'Budgets',icon:ChartNoAxesCombined},{name:'Payments',icon:ArrowUpRight}] as const).map(item=><button key={item.name} aria-label={item.name} className={`nav-item ${page===item.name?'active':''}`} onClick={()=>navigate(item.name)}><item.icon size={19}/><span>{item.name}</span>{item.name==='Payments'&&ledger.drafts.length>0&&<span className="nav-count">{ledger.drafts.length}</span>}{page===item.name&&<span className="nav-active-dot"/>}</button>)}</nav><div className="sidebar-accounts"><div className="sidebar-section-title">MY ACCOUNTS<button className="icon-button" aria-label="Add account" onClick={()=>open('account')}><Plus size={15}/></button></div>{ledger.accounts.map(a=><button className="sidebar-account" key={a.id} onClick={()=>{setPage('Transactions');setAccountFilter(a.id);setCategoryFilter('all');}}><span className={`account-dot ${a.color}`}/><span>{a.name}</span><ChevronRight size={13}/></button>)}</div><div className="sidebar-bottom"><button className={`nav-item ${page==='Settings'?'active':''}`} onClick={()=>navigate('Settings')}><Settings size={19}/>Settings</button></div></aside>
   <main inert={Boolean(modal||selected)}><header className="topbar"><div className="breadcrumb">My workspace <ChevronRight size={13}/><span>{page}</span></div><div className="topbar-right"><span className="save-status"><span/>{saveError?'Save failed':saved?'Saved on this device':'Saving…'}</span><button className="icon-button help" aria-label="About GeldApp" onClick={()=>navigate('Settings')}><CircleHelp size={19}/></button></div></header>
   {saveError&&<div role="alert" className="error-banner">{saveError}</div>}
-  {startedWithSample&&<div className="sample-banner">This workspace started with sample data.</div>}
+  {mayContainSampleData(ledger)&&<div className="sample-banner">This workspace may contain sample data. Check balances and records before relying on them.</div>}
   <div className="page-content"><div className="page-heading"><div><h1>{page}</h1></div><div className="heading-actions">{page!=='Settings'&&<label className="month-picker"><select aria-label="Select month" value={month} onChange={e=>setMonth(e.target.value)}>{months.map(m=><option key={m} value={m}>{new Date(m+'-01T12:00:00').toLocaleDateString('en',{month:'long',year:'numeric'})}</option>)}</select><ChevronDown size={14}/></label>}<button className="button primary" onClick={()=>open(page==='Accounts'?'account':page==='Budgets'?'budget':page==='Transactions'?'transaction':page==='Settings'?'backup':'payment')}><Plus size={17}/>{page==='Accounts'?'Add account':page==='Budgets'?'Set budget':page==='Transactions'?'Add transaction':page==='Settings'?'Create backup':'New payment'}</button></div></div>
   {page==='Overview'&&<>
    <div className="summary-grid"><section className="balance-card"><div className="balance-top"><span>Total balance</span><button className="icon-button" aria-label={hidden?'Show balances':'Hide balances'} onClick={()=>setHidden(!hidden)}>{hidden?<EyeOff size={17}/>:<Eye size={17}/>}</button></div><div className="total-balance">{display(total)}</div><div className="balance-bottom"><span className="balance-caption">Across {ledger.accounts.length} accounts</span></div></section><section className="stat-card"><span className="stat-icon mint"><ArrowDownLeft size={22}/></span><div className="stat-label">Money in</div><div className="stat-value">{display(income)}</div><div className="stat-foot"><span className="positive"><ArrowDownLeft size={13}/> Income</span><span>this month</span></div></section><section className="stat-card"><span className="stat-icon peach"><ArrowUpRight size={22}/></span><div className="stat-label">Money out</div><div className="stat-value">{display(spending)}</div><div className="stat-foot"><span className="spending-text">Everyday spending</span><span>this month</span></div></section><section className="stat-card"><span className="stat-icon lilac"><ArrowLeftRight size={21}/></span><div className="stat-label">Net movement</div><div className="stat-value">{display(income-spending)}</div><div className="stat-foot"><span className="positive">{income?Math.round((income-spending)/income*100):0}% of income</span><span>this month</span></div></section></div>
