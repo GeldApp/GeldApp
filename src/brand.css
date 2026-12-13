@@ -40,8 +40,11 @@ h1 { color: #172536; letter-spacing: -1px; }
 .chart-legend { font-size: 11px; }
 .chart-legend i.income-key { width: 10px; height: 10px; border: 2px solid #203650; border-radius: 50%; background: white; }
 .chart-legend i.expense-key { width: 8px; height: 8px; border-radius: 1px; background: #ad7e28; }
-.chart-y { font-size: 10px; }
-.chart-grid, .chart-lines { position: absolute; inset: 5px 0 31px; }
+.chart-scroll-hint { display: none; }
+.chart { overflow-x: auto; }
+.chart-y { flex-shrink: 0; font-size: 10px; padding-bottom: 44px; }
+.chart-plot.six-months { min-width: 264px; }
+.chart-grid, .chart-lines { position: absolute; inset: 5px 0 49px; }
 .chart-lines svg { display: block; width: 100%; height: 100%; overflow: visible; }
 .chart-lines polyline { fill: none; stroke-width: 2; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
 .income-line { stroke: #203650; }
@@ -49,8 +52,8 @@ h1 { color: #172536; letter-spacing: -1px; }
 .income-point, .expense-point { position: absolute; transform: translate(-50%, -50%); }
 .income-point { width: 14px; height: 14px; border: 2px solid #203650; border-radius: 50%; background: white; }
 .expense-point { width: 7px; height: 7px; border-radius: 1px; background: #ad7e28; }
-.chart-months { position: absolute; bottom: 0; width: 100%; display: flex; }
-.chart-months > span, .chart-months > button { flex: 1; min-width: 0; text-align: center; font-size: 10px; color: #5d6876; }
+.chart-months { position: absolute; bottom: 0; width: 100%; height: 44px; display: flex; }
+.chart-months > span, .chart-months > button { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: center; text-align: center; font-size: 10px; color: #5d6876; }
 .chart-months > button { position: relative; cursor: pointer; }
 .chart-months > .current { color: #172536; font-weight: 700; }
 .chart-tooltip { display: none; position: absolute; z-index: 3; bottom: calc(100% + 9px); left: 50%; transform: translateX(-50%); width: 150px; padding: 10px; background: #172536; color: white; border-radius: 3px; text-align: left; font-size: 11px; font-weight: 400; box-shadow: 0 3px 12px rgb(23 37 54 / 20%); pointer-events: none; }
@@ -88,6 +91,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   .sidebar nav { margin-top: 35px; }
 }
 @media (max-width: 500px) {
+  .chart-scroll-hint { display: block; margin: 10px 18px 0; color: #526170; font-size: 10px; }
   .summary-grid { grid-template-columns: 1fr; }
   .stat-card { border-left: 0; border-top: 1px solid var(--brand-line); }
 }
