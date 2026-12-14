@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { applyIfCurrent, LatestRequest, lockAfterSaves, SessionEpoch, shouldSendActivityPing } from './session';
+import { applyIfCurrent, LatestRequest, lockAfterSaves, SessionEpoch, shouldSendActivityPing, verifySessionSnapshot } from './session';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { VaultGate } from './Vault';
+import type { VaultStatus } from './storage';
 
 const unlocked = (generation: number) => ({ generation, session_active: true, unlocked: true });
 const locked = (generation: number) => ({ generation, session_active: true, unlocked: false });
@@ -62,6 +66,87 @@ describe('SessionEpoch', () => {
     expect(result.invalidated).toBe(true);
     await expect(applyIfCurrent(Promise.resolve('old decrypted data'), () => session.isCurrent(ticket), apply)).resolves.toBe(false);
     expect(apply).not.toHaveBeenCalled();
+  });
+});
+
+describe('session verification with pending edits', () => {
+  it.each(['rejected','delayed'])('hides on a %s snapshot without cancelling a pending save, then restores the edits', async failure => {
+    vi.useFakeTimers();
+    try {
+      const session = new SessionEpoch();
+      session.reconcile(unlocked(7));
+      const ticket = session.capture()!;
+      let visible = true;
+      let ledger: string | null = 'edited ledger';
+      let saved = '';
+      let finishSave!: () => void;
+      const pendingSave = new Promise<void>(resolve => { finishSave = resolve; }).then(() => {
+        if (session.isCurrent(ticket)) saved = ledger!;
+      });
+      let finishSnapshot!: (value: ReturnType<typeof unlocked>) => void;
+      const delayed = new Promise<ReturnType<typeof unlocked>>(resolve => { finishSnapshot = resolve; });
+      const handlers = {active:()=>true, unknown:()=>{visible=false;}, locked:()=>{visible=false;ledger=null;}, verified:()=>{visible=true;}};
+      const check = verifySessionSnapshot(session,ticket,()=>failure==='rejected'?Promise.reject(new Error('unavailable')):delayed,handlers,50);
+      if (failure==='delayed') await vi.advanceTimersByTimeAsync(50);
+      await check;
+      expect(visible).toBe(false);
+      expect(ledger).toBe('edited ledger');
+      finishSave();
+      await pendingSave;
+      expect(saved).toBe('edited ledger');
+      await verifySessionSnapshot(session,ticket,async()=>unlocked(7),handlers);
+      expect(visible).toBe(true);
+      expect(ledger).toBe('edited ledger');
+      finishSnapshot(locked(8));
+      await Promise.resolve();
+      expect(ledger).toBe('edited ledger');
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('discards pending data and fences the save only after a confirmed lock', async () => {
+    const session = new SessionEpoch();
+    session.reconcile(unlocked(7));
+    const ticket = session.capture()!;
+    let visible = true;
+    let ledger: string | null = 'unsaved edit';
+    let warned = false;
+    let finishSave!: () => void;
+    let saved = false;
+    const pendingSave = new Promise<void>(resolve => { finishSave = resolve; }).then(() => {
+      if (session.isCurrent(ticket)) saved = true;
+    });
+    await verifySessionSnapshot(session,ticket,async()=>locked(8),{
+      active:()=>true,
+      unknown:()=>{visible=false;},
+      locked:()=>{visible=false;warned=ledger!==null;ledger=null;},
+      verified:()=>{visible=true;},
+    });
+    finishSave();
+    await pendingSave;
+    expect({visible,ledger,warned,saved}).toEqual({visible:false,ledger:null,warned:true,saved:false});
+  });
+
+  it('ignores a snapshot that returns after the workspace was hidden', async () => {
+    const session = new SessionEpoch();
+    session.reconcile(unlocked(7));
+    const ticket = session.capture()!;
+    let active = true;
+    let finish!: (value: ReturnType<typeof unlocked>) => void;
+    const pending = new Promise<ReturnType<typeof unlocked>>(resolve => { finish = resolve; });
+    const verified = vi.fn();
+    const check = verifySessionSnapshot(session,ticket,()=>pending,{active:()=>active,unknown:vi.fn(),locked:vi.fn(),verified});
+    active = false;
+    finish(unlocked(7));
+    await check;
+    expect(verified).not.toHaveBeenCalled();
+    expect(session.isCurrent(ticket)).toBe(true);
+  });
+
+  it('warns at the lock screen if the last changes were not confirmed saved', () => {
+    const status: VaultStatus = {vault_exists:true,unlocked:false,generation:8,session_active:true,lock_reason:null,legacy_files:[],biometric_enabled:false,biometric_available:false,biometric_supported:false,biometric_signing_entitlements:null,previous_vault_exists:false};
+    const render=(unsavedChangesLost:boolean)=>renderToStaticMarkup(createElement(VaultGate,{status,unsavedChangesLost,onUnlocked:async()=>{},isGenerationCurrent:()=>true,reconcileStatus:async()=>{}}));
+    expect(render(true)).toContain('The vault locked before all changes could be confirmed saved.');
+    expect(render(false)).not.toContain('The vault locked before all changes could be confirmed saved.');
   });
 });
 

@@ -6,7 +6,7 @@ import { SampleDataNotice } from './SampleDataNotice';
 import { getVaultStatus, getVaultSessionSnapshot, loadLedger, saveLedger, download, encryptBackup, decryptBackup, lockVault, setVaultBiometric, vaultActivity, type VaultStatus } from './storage';
 import { VaultGate } from './Vault';
 import { defaultDataProtectionGroupDeclared } from './biometric-status';
-import { applyIfCurrent, LatestRequest, lockAfterSaves, SessionEpoch, shouldSendActivityPing, type VaultLockedEvent, type VaultSessionActiveEvent } from './session';
+import { applyIfCurrent, LatestRequest, lockAfterSaves, SessionEpoch, shouldSendActivityPing, verifySessionSnapshot, type VaultLockedEvent, type VaultSessionActiveEvent } from './session';
 import { getVersion } from '@tauri-apps/api/app';
 import { isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -27,7 +27,10 @@ export default function App() {
  const saveQueue=useRef(Promise.resolve());
  const skipNextSave=useRef(false);
  const ledgerRef=useRef<Ledger|null>(null);
+ const savedLedgerRef=useRef<Ledger|null>(null);
+ const [unsavedChangesLost,setUnsavedChangesLost]=useState(false);
  const vaultStatusRef=useRef<VaultStatus|null>(null);
+ const visibilitySequence=useRef(new LatestRequest());
  const sessionRef=useRef(new SessionEpoch());
  const statusRequestSequence=useRef(new LatestRequest());
  const handleNativeLockRef=useRef<(event:VaultLockedEvent)=>void>(()=>{});
@@ -64,7 +67,7 @@ export default function App() {
   saveQueue.current=saveQueue.current.catch(()=>{}).then(async()=>{
    if(!current())throw new Error('stale session');
    await saveLedger(snapshot,generation);
-  }).then(()=>{if(current()){setSaved(true);setSaveError('');}}).catch(e=>{if(current()&&(e as Error).message!=='stale session')setSaveError('Could not save changes. Export a backup before closing.');});
+  }).then(()=>{if(current()){savedLedgerRef.current=snapshot;setSaved(ledgerRef.current===snapshot);setSaveError('');}}).catch(e=>{if(current()&&(e as Error).message!=='stale session')setSaveError('Could not save changes. Export a backup before closing.');});
  },[ledger,browserPreview,vaultUnlocked,vaultGeneration]);
  useEffect(()=>{if(!toast)return;const id=setTimeout(()=>setToast(''),4500);return()=>clearTimeout(id);},[toast]);
  useEffect(()=>{
@@ -83,28 +86,19 @@ export default function App() {
   const generation=vaultStatus?.generation;
   if(!isTauri()||generation===undefined||!vaultStatus?.unlocked||!vaultStatus.session_active)return;
   let alive=true;let inFlight=false;
-  const hideUntilVerified=(ticket:{generation:number;epoch:number})=>{
-   if(!alive||!sessionRef.current.isCurrent(ticket))return false;
-   statusRequestSequence.current.invalidate();sessionRef.current.invalidatePendingUiWork();setSuspendedUi(true);clearUnlockedWorkspaceRef.current();return true;
-  };
   const poll=async()=>{
    if(!alive||inFlight||document.visibilityState!=='visible')return;
    const ticket=sessionRef.current.capture();if(!ticket||ticket.generation!==generation)return;
-   inFlight=true;let timedOut=false;
-   const timeout=setTimeout(()=>{timedOut=hideUntilVerified(ticket);if(timedOut)void refreshSessionRef.current(false).catch(()=>{});},5000);
+   const verification=visibilitySequence.current.start();
+   inFlight=true;
    try {
-    const snapshot=await getVaultSessionSnapshot();
-    if(!alive)return;
-    if(timedOut){await refreshSessionRef.current(false).catch(()=>{});return;}
-    if(!sessionRef.current.isCurrent(ticket))return;
-    const result=sessionRef.current.reconcile(snapshot);
-    if(!result.accepted)return;
-    if(result.invalidated||snapshot.generation!==ticket.generation||!snapshot.unlocked||!snapshot.session_active){
-     setSuspendedUi(true);clearUnlockedWorkspaceRef.current();await refreshSessionRef.current(false).catch(()=>{});
-    }
-   } catch {
-    if(hideUntilVerified(ticket))await refreshSessionRef.current(false).catch(()=>{});
-   } finally {clearTimeout(timeout);inFlight=false;}
+    await verifySessionSnapshot(sessionRef.current,ticket,getVaultSessionSnapshot,{
+     active:()=>alive&&visibilitySequence.current.isCurrent(verification),
+     unknown:()=>{statusRequestSequence.current.invalidate();setSuspendedUi(true);void refreshSessionRef.current(false).catch(()=>{});},
+     locked:(snapshot)=>{statusRequestSequence.current.invalidate();clearUnlockedWorkspaceRef.current();if(!snapshot.unlocked||!snapshot.session_active){setVaultStatus(current=>current?{...current,...snapshot,lock_reason:snapshot.lock_reason??null}:current);setSuspendedUi(document.visibilityState!=='visible');}else setSuspendedUi(true);void refreshSessionRef.current(false).catch(()=>{});},
+     verified:()=>{if(document.visibilityState==='visible')setSuspendedUi(false);},
+    });
+   } finally {inFlight=false;}
   };
   void poll();const interval=setInterval(()=>void poll(),2000);
   return()=>{alive=false;clearInterval(interval);};
@@ -112,13 +106,13 @@ export default function App() {
  useEffect(()=>{
   if(!isTauri())return;
   const reconcile=()=>{if(document.visibilityState==='visible')void refreshSessionRef.current(false).catch(()=>{});};
-  const visibility=()=>{if(document.visibilityState==='hidden')setSuspendedUi(true);else reconcile();};
+  const visibility=()=>{if(document.visibilityState==='hidden'){visibilitySequence.current.invalidate();statusRequestSequence.current.invalidate();setSuspendedUi(true);}else reconcile();};
   document.addEventListener('visibilitychange',visibility);window.addEventListener('focus',reconcile);window.addEventListener('pageshow',reconcile);
   return()=>{document.removeEventListener('visibilitychange',visibility);window.removeEventListener('focus',reconcile);window.removeEventListener('pageshow',reconcile);};
  },[]);
  useEffect(()=>{const fn=(e:KeyboardEvent)=>{if(e.key==='Escape'){setModal(null);setSelected(null);} if((e.metaKey||e.ctrlKey)&&e.key==='k'){e.preventDefault();document.getElementById('search')?.focus();}};document.addEventListener('keydown',fn);return()=>document.removeEventListener('keydown',fn);},[]);
  useEffect(()=>{ if(!modal&&!selected)return; const prior=document.activeElement as HTMLElement|null; const dialog=document.querySelector<HTMLElement>('[role="dialog"]'); const selectors='button, input, select, textarea, [tabindex="0"]'; const focusable=()=>Array.from(dialog?.querySelectorAll<HTMLElement>(selectors)||[]).filter(el=>!el.hasAttribute('disabled')); focusable()[0]?.focus(); const trap=(e:KeyboardEvent)=>{if(e.key!=='Tab')return;const els=focusable(); const first=els[0],last=els.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last?.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first?.focus();}};document.addEventListener('keydown',trap);return()=>{document.removeEventListener('keydown',trap);prior?.focus();}; },[modal,selected]);
- function clearUnlockedWorkspace() { setSelected(null);setModal(null);setError('');setBusy(false);setLocking(false);setQuery('');setAccountFilter('all');setCategoryFilter('all');setHidden(false);setLedger(null);setToast('');setSaved(false);setSaveError('');setLoadError('');if(fileRef.current)fileRef.current.value=''; }
+ function clearUnlockedWorkspace() { if(ledgerRef.current&&ledgerRef.current!==savedLedgerRef.current)setUnsavedChangesLost(true);savedLedgerRef.current=null;setSelected(null);setModal(null);setError('');setBusy(false);setLocking(false);setQuery('');setAccountFilter('all');setCategoryFilter('all');setHidden(false);setLedger(null);setToast('');setSaved(false);setSaveError('');setLoadError('');if(fileRef.current)fileRef.current.value=''; }
  clearUnlockedWorkspaceRef.current=clearUnlockedWorkspace;
  function applyStatus(status:VaultStatus) {
   if(!status.browser_preview){
@@ -148,11 +142,11 @@ export default function App() {
     if(!status.browser_preview&&!ticket)return;
     setLoadError('');
     try {
-     await applyIfCurrent(loadLedger(ticket?.generation??status.generation),()=>status.browser_preview||sessionRef.current.isCurrent(ticket),(data)=>{skipNextSave.current=Boolean(data);setLedger(data||demoLedger());});
+     await applyIfCurrent(loadLedger(ticket?.generation??status.generation),()=>status.browser_preview||sessionRef.current.isCurrent(ticket),(data)=>{skipNextSave.current=Boolean(data);savedLedgerRef.current=data;setLedger(data||demoLedger());});
     } catch(e) { if(status.browser_preview||sessionRef.current.isCurrent(ticket))setLoadError(String(e)); }
    }
   }
-  setSuspendedUi(false);
+  if(statusRequestSequence.current.isCurrent(request)&&document.visibilityState==='visible')setSuspendedUi(false);
  }
  handleNativeLockRef.current=handleNativeLock;
  refreshSessionRef.current=refreshSession;
@@ -167,7 +161,7 @@ export default function App() {
   const ticket=sessionRef.current.capture();
   if(!ticket)return;
   setLoadError('');
-  await applyIfCurrent(loadLedger(generation),()=>sessionRef.current.isCurrent(ticket),(data)=>{skipNextSave.current=true;setLedger(data);});
+  await applyIfCurrent(loadLedger(generation),()=>sessionRef.current.isCurrent(ticket),(data)=>{skipNextSave.current=true;savedLedgerRef.current=data;setLedger(data);});
  }
  async function changeBiometric(enabled:boolean) { const ticket=sessionRef.current.capture();if(!ticket)return;try { await setVaultBiometric(enabled,ticket.generation);if(!sessionRef.current.isCurrent(ticket))return;await refreshSession(false);if(sessionRef.current.isCurrent(ticket))notify(enabled?'Touch ID can unlock this vault.':'Touch ID unlocking is off.'); } catch(e) { if(sessionRef.current.isCurrent(ticket))notify((e as Error).message||'Could not update Touch ID. Your passphrase still works.'); } }
  function captureUiWork() { const browser=vaultStatusRef.current?.browser_preview===true;const ticket=browser?null:sessionRef.current.capture();return {ticket,current:()=>browser||sessionRef.current.isCurrent(ticket)}; }
@@ -177,7 +171,7 @@ export default function App() {
   try {
    const completed=await lockAfterSaves(()=>sessionRef.current.isCurrent(ticket),saveQueue.current,()=>{
     const latest=ledgerRef.current;if(!latest||!sessionRef.current.isCurrent(ticket))return Promise.reject(new Error('The vault locked before the final save.'));
-    return saveLedger(latest,ticket.generation);
+    return saveLedger(latest,ticket.generation).then(()=>{if(sessionRef.current.isCurrent(ticket))savedLedgerRef.current=latest;});
    },()=>lockVault(ticket.generation),()=>{
     if(!sessionRef.current.lock({generation:ticket.generation+1,reason:'manual'}))return;
     statusRequestSequence.current.invalidate();clearUnlockedWorkspace();setLocking(false);
@@ -189,9 +183,10 @@ export default function App() {
   } catch(e) {
    setLocking(false);
    if(!sessionRef.current.isCurrent(ticket)){return;}
+   setSaveError('The lock could not be completed. Review your changes before trying again.');
    try { await refreshSession(false); }
    catch {
-    statusRequestSequence.current.invalidate();sessionRef.current.invalidatePendingUiWork();clearUnlockedWorkspace();setVaultStatus(null);setLoadError('Could not confirm whether the vault is locked. Restart GeldApp and check before continuing.');return;
+    statusRequestSequence.current.invalidate();setSuspendedUi(true);return;
    }
    const confirmed=vaultStatusRef.current;
    if(!sessionRef.current.isCurrent(ticket)||!confirmed||confirmed.generation!==ticket.generation||!confirmed.unlocked||!confirmed.session_active)return;
@@ -199,10 +194,10 @@ export default function App() {
   }
  }
  const tx=useMemo(()=>ledger?.transactions.filter(t=>(accountFilter==='all'||t.accountId===accountFilter)&&(categoryFilter==='all'||t.category===categoryFilter)&&t.date.startsWith(month)&&`${t.merchant} ${t.note} ${t.category}`.toLowerCase().includes(query.toLowerCase())).sort((a,b)=>b.date.localeCompare(a.date)) || [],[ledger,query,accountFilter,categoryFilter,month]);
- if(loadError)return <div className="loading"><LockKeyhole/><h1>Your data needs attention.</h1><p>GeldApp could not read the saved ledger. It has been left untouched.</p><code>{loadError}</code></div>;
  if(suspendedUi&&isTauri())return <div className="loading"><LockKeyhole/><h1>Securing your workspace.</h1><p>Checking vault status before showing your data.</p></div>;
+ if(loadError)return <div className="loading"><LockKeyhole/><h1>Your data needs attention.</h1><p>GeldApp could not read the saved ledger. It has been left untouched.</p><code>{loadError}</code></div>;
  if(!vaultStatus)return <div className="loading"><img className="brand-symbol" src="/geldapp-mark.svg" alt=""/><p>Loading ledger…</p></div>;
- if(!vaultStatus.browser_preview&&!vaultStatus.unlocked)return <VaultGate status={vaultStatus} onUnlocked={completeUnlock} isGenerationCurrent={generation=>sessionRef.current.isGenerationCurrent(generation)} reconcileStatus={()=>refreshSession(false)}/>;
+ if(!vaultStatus.browser_preview&&(!vaultStatus.unlocked||!vaultStatus.session_active))return <VaultGate status={vaultStatus} unsavedChangesLost={unsavedChangesLost} onUnlocked={completeUnlock} isGenerationCurrent={generation=>sessionRef.current.isGenerationCurrent(generation)} reconcileStatus={()=>refreshSession(false)}/>;
  if(!ledger)return <div className="loading"><img className="brand-symbol" src="/geldapp-mark.svg" alt=""/><p>Loading ledger…</p></div>;
  const monthTx=ledger.transactions.filter(t=>t.date.startsWith(month));
  const income=monthTx.filter(t=>t.amount>0&&t.category!=='Transfers').reduce((s,t)=>s+t.amount,0);
@@ -251,6 +246,7 @@ export default function App() {
   <aside className="sidebar" inert={Boolean(modal||selected)}><a className="brand" href="#" onClick={e=>{e.preventDefault();navigate('Overview');}}><img className="brand-symbol" src="/geldapp-mark.svg" alt=""/>GeldApp<span className="brand-period">.</span></a><nav aria-label="Main navigation">{([{name:'Overview',icon:LayoutDashboard},{name:'Transactions',icon:ArrowLeftRight},{name:'Accounts',icon:Wallet},{name:'Budgets',icon:ChartNoAxesCombined},{name:'Payments',icon:ArrowUpRight}] as const).map(item=><button key={item.name} aria-label={item.name} className={`nav-item ${page===item.name?'active':''}`} onClick={()=>navigate(item.name)}><item.icon size={19}/><span>{item.name}</span>{item.name==='Payments'&&ledger.drafts.length>0&&<span className="nav-count">{ledger.drafts.length}</span>}{page===item.name&&<span className="nav-active-dot"/>}</button>)}</nav><div className="sidebar-accounts"><div className="sidebar-section-title">MY ACCOUNTS<button className="icon-button" aria-label="Add account" onClick={()=>open('account')}><Plus size={15}/></button></div>{ledger.accounts.map(a=><button className="sidebar-account" key={a.id} onClick={()=>{setPage('Transactions');setAccountFilter(a.id);setCategoryFilter('all');}}><span className={`account-dot ${a.color}`}/><span>{a.name}</span><ChevronRight size={13}/></button>)}</div><div className="sidebar-bottom"><button className={`nav-item ${page==='Settings'?'active':''}`} onClick={()=>navigate('Settings')}><Settings size={19}/>Settings</button></div></aside>
   <main inert={Boolean(modal||selected)}><header className="topbar"><div className="breadcrumb">My workspace <ChevronRight size={13}/><span>{page}</span></div><div className="topbar-right"><span className="save-status"><span/>{saveError?'Save failed':saved?'Saved on this device':'Saving…'}</span><button className="icon-button help" aria-label="About GeldApp" onClick={()=>navigate('Settings')}><CircleHelp size={19}/></button></div></header>
   {saveError&&<div role="alert" className="error-banner">{saveError}</div>}
+  {unsavedChangesLost&&<div role="alert" className="error-banner">The vault locked before all changes could be confirmed saved. Review your recent changes. <button onClick={()=>setUnsavedChangesLost(false)}>Dismiss</button></div>}
   <SampleDataNotice ledger={ledger}/>
   <div className="page-content"><div className="page-heading"><div><h1>{page}</h1></div><div className="heading-actions">{page!=='Settings'&&<label className="month-picker"><select aria-label="Select month" value={month} onChange={e=>setMonth(e.target.value)}>{months.map(m=><option key={m} value={m}>{new Date(m+'-01T12:00:00').toLocaleDateString('en',{month:'long',year:'numeric'})}</option>)}</select><ChevronDown size={14}/></label>}<button className="button primary" onClick={()=>open(page==='Accounts'?'account':page==='Budgets'?'budget':page==='Transactions'?'transaction':page==='Settings'?'backup':'payment')}><Plus size={17}/>{page==='Accounts'?'Add account':page==='Budgets'?'Set budget':page==='Transactions'?'Add transaction':page==='Settings'?'Create backup':'New payment'}</button></div></div>
   {page==='Overview'&&<>

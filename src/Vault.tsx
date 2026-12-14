@@ -5,7 +5,7 @@ import { migrateLegacyVault, recoverPreviousVault, setupVault, unlockBiometric, 
 import { defaultDataProtectionGroupDeclared } from './biometric-status';
 import './vault.css';
 
-export function VaultGate({status,onUnlocked,isGenerationCurrent,reconcileStatus}:{status:VaultStatus;onUnlocked:(generation:number)=>Promise<void>;isGenerationCurrent:(generation:number)=>boolean;reconcileStatus:()=>Promise<void>}) {
+export function VaultGate({status,unsavedChangesLost,onUnlocked,isGenerationCurrent,reconcileStatus}:{status:VaultStatus;unsavedChangesLost:boolean;onUnlocked:(generation:number)=>Promise<void>;isGenerationCurrent:(generation:number)=>boolean;reconcileStatus:()=>Promise<void>}) {
  const [passphrase,setPassphrase]=useState(''); const [confirm,setConfirm]=useState(''); const [source,setSource]=useState(status.legacy_files[0]||'');
  const [error,setError]=useState(''); const [busy,setBusy]=useState(false); const [confirmRecovery,setConfirmRecovery]=useState(false);
  const attempt=useRef(0);
@@ -50,6 +50,7 @@ export function VaultGate({status,onUnlocked,isGenerationCurrent,reconcileStatus
   <h1>{initial?(status.legacy_files.length?'Protect saved data':'Create your vault'):'Unlock your vault'}</h1>
   <p>{initial?(status.legacy_files.length?'Choose one existing ledger snapshot to encrypt. The original files stay in place until you review them.':'Your ledger will be encrypted on this device. Keep your passphrase safe; it is the recovery key.'):'Unlock your encrypted ledger with your passphrase.'}</p>
   {lockNotice&&<div className="notice" role="status"><LockKeyhole size={17}/><span>{lockNotice}</span></div>}
+  {unsavedChangesLost&&<div className="notice" role="status"><LockKeyhole size={17}/><span>The vault locked before all changes could be confirmed saved. Review your recent changes after unlocking.</span></div>}
   {status.legacy_files.length>0&&!status.vault_exists&&<div className="vault-migration"><strong>Plaintext snapshots found</strong><label className="field"><span>Choose the version to migrate</span><select value={source} onChange={e=>setSource(e.target.value)}>{status.legacy_files.map(name=><option key={name}>{name}</option>)}</select></label><small>{status.legacy_files.join(' · ')} stay as plaintext until you verify the vault and remove them yourself.</small></div>}
   <form onSubmit={submit}>
    <label className="field"><span>Passphrase</span><input type="password" autoComplete={initial?'new-password':'current-password'} minLength={initial?12:1} required value={passphrase} onChange={e=>setPassphrase(e.target.value)}/></label>
