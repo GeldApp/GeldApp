@@ -41,7 +41,18 @@ describe('sample data detection',()=>{
   const notice=renderToStaticMarkup(createElement(SampleDataNotice,{ledger:reloaded}));
   expect(notice).toContain('This workspace contains details matching the GeldApp sample ledger.');
   expect(notice).toContain('Real records can match too; check balances and transactions before relying on them.');
-  expect(renderToStaticMarkup(createElement(SampleDataNotice,{ledger:replacement}))).toBe('');
+  expect(renderToStaticMarkup(createElement(SampleDataNotice,{ledger:replacement}))).toContain('This workspace may still contain sample data');
+ });
+ it('keeps an uncertainty warning after changed sample data is exported and reimported',()=>{
+  const sample=demoLedger();
+  const replacement={...sample,accounts:[{...sample.accounts[0],id:'own',name:'My account'}],transactions:[],budgets:[],drafts:[]};
+  const edited={...sample.transactions[0],merchant:'Renamed merchant',amount:-12345};
+  const imported=importTransactions(replacement,parseCsv(exportCsv([edited]),'own')).ledger;
+  const reloaded=validateLedger(JSON.parse(JSON.stringify(imported)));
+  expect(mayContainSampleData(reloaded)).toBe(false);
+  const notice=renderToStaticMarkup(createElement(SampleDataNotice,{ledger:reloaded}));
+  expect(notice).toContain('This workspace may still contain sample data');
+  expect(notice).toContain('including edited or imported records');
  });
  it('describes matches rather than claiming their origin',()=>{
   const sample=demoLedger();
