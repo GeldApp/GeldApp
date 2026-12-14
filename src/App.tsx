@@ -6,7 +6,7 @@ import { SampleDataNotice } from './SampleDataNotice';
 import { getVaultStatus, getVaultSessionSnapshot, loadLedger, saveLedger, download, encryptBackup, decryptBackup, lockVault, setVaultBiometric, vaultActivity, type VaultStatus } from './storage';
 import { VaultGate } from './Vault';
 import { defaultDataProtectionGroupDeclared } from './biometric-status';
-import { applyIfCurrent, LatestRequest, lockAfterSaves, SessionEpoch, shouldSendActivityPing, verifySessionSnapshot, type VaultLockedEvent, type VaultSessionActiveEvent } from './session';
+import { applyIfCurrent, LatestRequest, lockAfterSaves, SessionEpoch, shouldSendActivityPing, suspendUnverified, verifySessionSnapshot, type VaultLockedEvent, type VaultSessionActiveEvent } from './session';
 import { getVersion } from '@tauri-apps/api/app';
 import { isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -94,7 +94,7 @@ export default function App() {
    try {
     await verifySessionSnapshot(sessionRef.current,ticket,getVaultSessionSnapshot,{
      active:()=>alive&&visibilitySequence.current.isCurrent(verification),
-     unknown:()=>{statusRequestSequence.current.invalidate();setSuspendedUi(true);void refreshSessionRef.current(false).catch(()=>{});},
+     unknown:()=>{suspendUnverified(visibilitySequence.current,statusRequestSequence.current,()=>setSuspendedUi(true));void refreshSessionRef.current(false).catch(()=>{});},
      locked:(snapshot)=>{statusRequestSequence.current.invalidate();clearUnlockedWorkspaceRef.current();if(!snapshot.unlocked||!snapshot.session_active){setVaultStatus(current=>current?{...current,...snapshot,lock_reason:snapshot.lock_reason??null}:current);setSuspendedUi(document.visibilityState!=='visible');}else setSuspendedUi(true);void refreshSessionRef.current(false).catch(()=>{});},
      verified:()=>{if(document.visibilityState==='visible')setSuspendedUi(false);},
     });
@@ -106,7 +106,7 @@ export default function App() {
  useEffect(()=>{
   if(!isTauri())return;
   const reconcile=()=>{if(document.visibilityState==='visible')void refreshSessionRef.current(false).catch(()=>{});};
-  const visibility=()=>{if(document.visibilityState==='hidden'){visibilitySequence.current.invalidate();statusRequestSequence.current.invalidate();setSuspendedUi(true);}else reconcile();};
+  const visibility=()=>{if(document.visibilityState==='hidden')suspendUnverified(visibilitySequence.current,statusRequestSequence.current,()=>setSuspendedUi(true));else reconcile();};
   document.addEventListener('visibilitychange',visibility);window.addEventListener('focus',reconcile);window.addEventListener('pageshow',reconcile);
   return()=>{document.removeEventListener('visibilitychange',visibility);window.removeEventListener('focus',reconcile);window.removeEventListener('pageshow',reconcile);};
  },[]);
@@ -183,10 +183,11 @@ export default function App() {
   } catch(e) {
    setLocking(false);
    if(!sessionRef.current.isCurrent(ticket)){return;}
+   suspendUnverified(visibilitySequence.current,statusRequestSequence.current,()=>setSuspendedUi(true));
    setSaveError('The lock could not be completed. Review your changes before trying again.');
    try { await refreshSession(false); }
    catch {
-    statusRequestSequence.current.invalidate();setSuspendedUi(true);return;
+    suspendUnverified(visibilitySequence.current,statusRequestSequence.current,()=>setSuspendedUi(true));return;
    }
    const confirmed=vaultStatusRef.current;
    if(!sessionRef.current.isCurrent(ticket)||!confirmed||confirmed.generation!==ticket.generation||!confirmed.unlocked||!confirmed.session_active)return;

@@ -37,6 +37,12 @@ export class LatestRequest {
   }
 }
 
+export function suspendUnverified(verification: LatestRequest, status: LatestRequest, hide: () => void): void {
+  verification.invalidate();
+  status.invalidate();
+  hide();
+}
+
 export function shouldSendActivityPing(isTrusted: boolean, now: number, lastPing: number, intervalMs = 10_000): boolean {
   return isTrusted && now - lastPing >= intervalMs;
 }

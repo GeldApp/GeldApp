@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { applyIfCurrent, LatestRequest, lockAfterSaves, SessionEpoch, shouldSendActivityPing, verifySessionSnapshot } from './session';
+import { applyIfCurrent, LatestRequest, lockAfterSaves, SessionEpoch, shouldSendActivityPing, suspendUnverified, verifySessionSnapshot } from './session';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { VaultGate } from './Vault';
@@ -140,6 +140,40 @@ describe('session verification with pending edits', () => {
     await check;
     expect(verified).not.toHaveBeenCalled();
     expect(session.isCurrent(ticket)).toBe(true);
+  });
+
+  it('keeps edits hidden when a pre-lock snapshot returns after lock and refresh fail', async () => {
+    const session = new SessionEpoch();
+    session.reconcile(unlocked(7));
+    const ticket = session.capture()!;
+    const verification = new LatestRequest();
+    const status = new LatestRequest();
+    let visible = true;
+    const ledger = 'pending edit';
+    let saved = '';
+    let finishSave!: () => void;
+    const save = new Promise<void>(resolve => { finishSave=resolve; }).then(()=>{if(session.isCurrent(ticket))saved=ledger;});
+    let finishSnapshot!: (value: ReturnType<typeof unlocked>) => void;
+    const pending = new Promise<ReturnType<typeof unlocked>>(resolve => { finishSnapshot=resolve; });
+    const preLock = verification.start();
+    const handlers = {active:()=>verification.isCurrent(preLock),unknown:vi.fn(),locked:vi.fn(),verified:()=>{visible=true;}};
+    const stale = verifySessionSnapshot(session,ticket,()=>pending,handlers);
+    const lock = vi.fn().mockRejectedValue(new Error('lock response lost'));
+    const refresh = vi.fn().mockRejectedValue(new Error('status unavailable'));
+    try { await lock(); } catch {
+      suspendUnverified(verification,status,()=>{visible=false;});
+      try { await refresh(); } catch { suspendUnverified(verification,status,()=>{visible=false;}); }
+    }
+    finishSnapshot(unlocked(7));
+    await stale;
+    expect(visible).toBe(false);
+    finishSave();
+    await save;
+    expect(saved).toBe(ledger);
+    const fresh = verification.start();
+    await verifySessionSnapshot(session,ticket,async()=>unlocked(7),{...handlers,active:()=>verification.isCurrent(fresh)});
+    expect(visible).toBe(true);
+    expect(saved).toBe(ledger);
   });
 
   it('warns at the lock screen if the last changes were not confirmed saved', () => {
