@@ -286,6 +286,9 @@ pub fn run() {
     #[cfg(feature = "e2e")]
     eprintln!("GELDAPP_E2E phase=run-entry");
 
+    let startup_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let setup_failed = startup_failed.clone();
+
     let builder = tauri::Builder::default();
     #[cfg(feature = "e2e")]
     let builder = builder
@@ -295,15 +298,48 @@ pub fn run() {
     #[cfg(feature = "e2e")]
     eprintln!("GELDAPP_E2E phase=webdriver-plugins-registered");
 
-    let builder = builder.setup(|app| {
+    let builder = builder.setup(move |app| {
         #[cfg(feature = "e2e")]
         eprintln!("GELDAPP_E2E phase=app-setup-entry");
 
-        let directory = data_directory(app.handle()).map_err(std::io::Error::other)?;
-        #[cfg(feature = "e2e")]
-        eprintln!("GELDAPP_E2E phase=fixture-directory-accepted");
-
-        let session = VaultSession::open(&directory).map_err(std::io::Error::other)?;
+        let session = match data_directory(app.handle())
+            .and_then(|directory| VaultSession::open(&directory))
+        {
+            Ok(session) => session,
+            Err(error) => {
+                setup_failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                eprintln!("{error}");
+                match tauri::WebviewWindowBuilder::new(
+                    app,
+                    "startup-error",
+                    tauri::WebviewUrl::App("startup-error.html".into()),
+                )
+                .title("GeldApp — Unable to open vault")
+                .inner_size(600.0, 320.0)
+                .build()
+                {
+                    Ok(_) => {
+                        #[cfg(feature = "e2e")]
+                        eprintln!("GELDAPP_E2E phase=startup-error-window");
+                    }
+                    Err(window_error) => {
+                        eprintln!("Could not display startup error: {window_error}");
+                        app.handle().exit(1);
+                    }
+                }
+                return Ok(());
+            }
+        };
+        let window_config = app
+            .config()
+            .app
+            .windows
+            .iter()
+            .find(|window| window.label == "main")
+            .ok_or_else(|| {
+                std::io::Error::other("The main app window configuration is unavailable")
+            })?;
+        tauri::WebviewWindowBuilder::from_config(app, window_config)?.build()?;
         #[cfg(feature = "e2e")]
         eprintln!("GELDAPP_E2E phase=vault-session-open");
 
@@ -368,9 +404,24 @@ pub fn run() {
     #[cfg(feature = "e2e")]
     eprintln!("GELDAPP_E2E phase=event-loop-start");
 
-    app.run(tauri::generate_context!())
-        .expect("Could not start GeldApp");
-
-    #[cfg(feature = "e2e")]
-    eprintln!("GELDAPP_E2E phase=app-exited");
+    let exit_code = app
+        .build(tauri::generate_context!())
+        .expect("Could not start GeldApp")
+        .run_return({
+            let startup_failed = startup_failed.clone();
+            move |_, event| {
+                if matches!(event, tauri::RunEvent::Exit)
+                    && startup_failed.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    std::process::exit(1);
+                }
+            }
+        });
+    std::process::exit(
+        if startup_failed.load(std::sync::atomic::Ordering::Relaxed) {
+            1
+        } else {
+            exit_code
+        },
+    );
 }
