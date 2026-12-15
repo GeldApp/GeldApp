@@ -15,7 +15,7 @@ describe('native vault setup', () => {
     await $('h1').waitForDisplayed({ timeout: 30_000 });
     const heading = await $('h1').getText();
     console.log('Native app initial screen:', heading, (await $('body').getText()).slice(0, 500));
-    await browser.waitUntil(async () => (await $('h1').getText()).includes('Create your private vault.'), {
+    await browser.waitUntil(async () => (await $('h1').getText()).includes('Create your vault'), {
       timeout: 30_000,
       timeoutMsg: 'The compiled app did not reach the isolated vault setup screen.',
     });
@@ -26,7 +26,7 @@ describe('native vault setup', () => {
     await passphraseFields[1].setValue(passphrase);
     await $('button*=Create encrypted vault').click();
 
-    await browser.waitUntil(async () => (await $('h1').getText()).includes('A little more clarity.'), {
+    await browser.waitUntil(async () => (await $('h1').getText()).includes('Overview'), {
       timeout: 60_000,
       timeoutMsg: 'The compiled app did not unlock after native vault creation.',
     });
@@ -130,7 +130,7 @@ describe('native vault setup', () => {
 
     await $('button*=Settings').click();
     await $('button*=Lock vault').click();
-    await browser.waitUntil(async () => (await $('h1').getText()).includes('Welcome back.'), {
+    await browser.waitUntil(async () => (await $('h1').getText()).includes('Unlock your vault'), {
       timeout: 30_000,
       timeoutMsg: 'The app did not save and lock through the native vault flow.',
     });

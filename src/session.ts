@@ -2,6 +2,7 @@ export type SessionSnapshot = {
   generation: number;
   session_active: boolean;
   unlocked: boolean;
+  lock_reason?: string | null;
 };
 
 export type VaultLockedEvent = {
@@ -34,6 +35,12 @@ export class LatestRequest {
   isCurrent(request: number): boolean {
     return request === this.sequence;
   }
+}
+
+export function suspendUnverified(verification: LatestRequest, status: LatestRequest, hide: () => void): void {
+  verification.invalidate();
+  status.invalidate();
+  hide();
 }
 
 export function shouldSendActivityPing(isTrusted: boolean, now: number, lastPing: number, intervalMs = 10_000): boolean {
@@ -129,6 +136,32 @@ export class SessionEpoch {
   invalidatePendingUiWork(): void {
     this.epoch += 1;
   }
+}
+
+export async function verifySessionSnapshot(
+  session: SessionEpoch,
+  ticket: SessionTicket,
+  readSnapshot: () => Promise<SessionSnapshot>,
+  handlers: { active: () => boolean; unknown: () => void; locked: (snapshot: SessionSnapshot) => void; verified: () => void },
+  timeoutMs = 5000,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), timeoutMs); });
+  let snapshot: SessionSnapshot | null;
+  try {
+    snapshot = await Promise.race([Promise.resolve().then(readSnapshot).catch(() => null), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!handlers.active() || !session.isCurrent(ticket)) return;
+  if (!snapshot) {
+    handlers.unknown();
+    return;
+  }
+  const result = session.reconcile(snapshot);
+  if (!result.accepted) return;
+  if (result.invalidated || !snapshot.unlocked || !snapshot.session_active) handlers.locked(snapshot);
+  else handlers.verified();
 }
 
 export async function lockAfterSaves(

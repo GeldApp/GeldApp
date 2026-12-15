@@ -1,20 +1,19 @@
 # GeldApp visual identity
 
-GeldApp uses a blue-black-and-gold identity over a clear ivory interface. The original site mark is shared across the app, browser favicon, wordmark, and Tauri source icon so the product reads as one brand from landing page to desktop.
+GeldApp uses a navy, ink and brass identity on neutral surfaces. The open-ledger mark is shared across the app, browser favicon, wordmark and Tauri source icon.
 
 ## Palette
 
 | Role | Color | Use |
 | --- | --- | --- |
-| Navy | `#123B73` | Brand mark, primary actions, balance card, selected navigation |
-| Deep navy | `#0C2B54` | Toasts and deep surfaces |
-| Warm gold | `#EFC76F` | Brand G, selected state details, current chart accents |
-| Ink | `#172536` | Main text and wordmark |
-| Muted | `#5D6876` | Supporting text |
-| Ivory gray | `#F5F6F7` | Main canvas and light surfaces |
-| Pale blue | `#E6ECF4` | Navigation rail and secondary surfaces |
+| Navy | `#203650` | Primary actions and balance |
+| Deep navy | `#172536` | Text and dark surfaces |
+| Brass | `#AD7E28` | Ledger entry, selected navigation and chart accents |
+| Muted | `#526170` | Supporting text |
+| Neutral gray | `#F5F6F7` | Main canvas |
+| Pale gray | `#EDF0F2` | Navigation rail |
 
-Gold stays on dark or tinted surfaces, or appears as a compact accent. Analytic series use blue and gold; transaction totals retain readable green for incoming money and red for outflows.
+Brass is a compact accent. Chart series use navy and brass; transaction totals distinguish incoming money.
 
 ## Assets
 
@@ -27,6 +26,4 @@ Bundled variable Manrope headings and DM Sans interface text keep the typography
 
 ## Interface treatment
 
-The ivory content surface keeps transaction rows and settings readable. Navy anchors the rail and primary balance, while gold marks selected navigation and the identity. Fine blue-gray dividers and all-caps labels keep dense financial information organized. Positive and negative amounts remain distinct through green and red text.
-
-Desktop and narrow browser previews were inspected at 1280×720 and 390px. The browser preview uses demo data and local storage; it cannot establish native vault behavior, Keychain behavior, or Windows appearance.
+Neutral surfaces, clear section headings and fine dividers keep transactions and settings readable. Navy anchors primary actions and the balance, while brass marks selected navigation and the identity.
