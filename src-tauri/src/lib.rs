@@ -6,6 +6,7 @@ use zeroize::Zeroizing;
 #[cfg(all(feature = "e2e", not(debug_assertions)))]
 compile_error!("The e2e WebDriver server may only be built in debug mode.");
 
+pub mod banking;
 mod vault;
 use vault::VaultSession;
 
