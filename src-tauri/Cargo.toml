@@ -31,7 +31,7 @@ chrono = { version = "0.4.45", default-features = false }
 tokio = { version = "1.54.1", features = ["macros", "time"] }
 tokio-util = "0.7.19"
 tauri-plugin-wdio-webdriver = { version = "2.0.0-next.0", optional = true }
-tauri-plugin-wdio = { version = "1", optional = true }
+tauri-plugin-wdio = { version = "2", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
